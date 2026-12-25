@@ -1,4 +1,4 @@
-name: Build & Release SecAuditM3
+name: Build & Release SecAudit
 
 on:
   workflow_dispatch:
