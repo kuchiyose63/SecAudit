@@ -32,6 +32,9 @@ data class OnlineAuditResult(
     val targetUrl: String,
     val httpCode: Int,
     val protocol: String,
+    val tlsVersion: String,
+    val certIssuer: String,
+    val certExpiry: String,
     val responseTimeMs: Long,
     val score: Int,
     val findings: List<AuditFinding>
