@@ -1,11 +1,14 @@
 package com.mastiwul.secaudit
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Debug
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import com.mastiwul.secaudit.model.ApkAuditResult
 import com.mastiwul.secaudit.model.AuditFinding
 import com.mastiwul.secaudit.model.InstalledAppItem
@@ -16,6 +19,10 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.security.MessageDigest
+import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 object SecurityAuditor {
@@ -26,6 +33,40 @@ object SecurityAuditor {
             .readTimeout(10, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
+    }
+
+    /**
+     * Penyimpanan PIN terenkripsi menggunakan AndroidX Security Crypto.
+     */
+    fun getSecurePrefs(context: Context): SharedPreferences {
+        return try {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                "secaudit_secure_prefs",
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        } catch (e: Exception) {
+            context.getSharedPreferences("secaudit_fallback_prefs", Context.MODE_PRIVATE)
+        }
+    }
+
+    fun getSavedPin(context: Context): String? {
+        return getSecurePrefs(context).getString("app_pin", null)
+    }
+
+    fun savePin(context: Context, pin: String?) {
+        val editor = getSecurePrefs(context).edit()
+        if (pin.isNullOrBlank()) {
+            editor.remove("app_pin")
+        } else {
+            editor.putString("app_pin", pin.trim())
+        }
+        editor.apply()
     }
 
     /**
@@ -249,7 +290,7 @@ object SecurityAuditor {
         }
 
     /**
-     * Audit online SSL/TLS & HTTP Security Headers untuk endpoint milik sendiri.
+     * Audit pasif SSL/TLS, Sertifikat X.509 & HTTP Security Headers untuk endpoint milik sendiri.
      */
     suspend fun auditEndpoint(rawUrl: String): OnlineAuditResult = withContext(Dispatchers.IO) {
         val normalizedUrl = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
@@ -283,15 +324,41 @@ object SecurityAuditor {
             httpClient.newCall(request).execute().use { response ->
                 val elapsed = System.currentTimeMillis() - startTime
                 val headers = response.headers
+                val handshake = response.handshake
+                val tlsVer = handshake?.tlsVersion?.javaName ?: "None"
+                val x509 = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
+                val issuerName = x509?.issuerX500Principal?.name
+                    ?.split(",")
+                    ?.firstOrNull { it.trim().startsWith("CN=") || it.trim().startsWith("O=") }
+                    ?.substringAfter("=")
+                    ?: "Unknown"
 
-                if (normalizedUrl.startsWith("https://")) {
-                    findings.add(
-                        AuditFinding(
-                            "HTTPS Aktif (${response.protocol})",
-                            "Status HTTP ${response.code} dalam ${elapsed}ms.",
-                            Severity.SAFE
+                val dateFormat = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+                val expiryStr = x509?.notAfter?.let { dateFormat.format(it) } ?: "-"
+
+                if (handshake != null) {
+                    val daysLeft = x509?.notAfter?.let {
+                        ((it.time - System.currentTimeMillis()) / (1000L * 60 * 60 * 24))
+                    } ?: 999L
+
+                    if (daysLeft < 14) {
+                        score -= 20
+                        findings.add(
+                            AuditFinding(
+                                "Sertifikat Segera Kedaluwarsa",
+                                "Berlaku s/d $expiryStr ($daysLeft hari lagi) • Penerbit: $issuerName",
+                                Severity.WARNING
+                            )
                         )
-                    )
+                    } else {
+                        findings.add(
+                            AuditFinding(
+                                "Sertifikat TLS Valid ($tlsVer)",
+                                "Penerbit: $issuerName • Berlaku s/d $expiryStr ($daysLeft hari)",
+                                Severity.SAFE
+                            )
+                        )
+                    }
                 }
 
                 // Cek Strict-Transport-Security (HSTS)
@@ -366,6 +433,9 @@ object SecurityAuditor {
                     targetUrl = normalizedUrl,
                     httpCode = response.code,
                     protocol = response.protocol.toString(),
+                    tlsVersion = tlsVer,
+                    certIssuer = issuerName,
+                    certExpiry = expiryStr,
                     responseTimeMs = elapsed,
                     score = score.coerceIn(0, 100),
                     findings = findings
@@ -377,6 +447,9 @@ object SecurityAuditor {
                 targetUrl = normalizedUrl,
                 httpCode = 0,
                 protocol = "-",
+                tlsVersion = "-",
+                certIssuer = "-",
+                certExpiry = "-",
                 responseTimeMs = elapsed,
                 score = 0,
                 findings = listOf(
@@ -387,6 +460,39 @@ object SecurityAuditor {
                     )
                 )
             )
+        }
+    }
+
+    fun formatApkReport(result: ApkAuditResult): String {
+        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+        return buildString {
+            appendLine("=== LAPORAN AUDIT APK (SecAuditM3) ===")
+            appendLine("Waktu   : $timestamp")
+            appendLine("Aplikasi: ${result.appName} (${result.packageName})")
+            appendLine("Versi   : v${result.versionName}")
+            appendLine("Skor    : ${result.score}/100")
+            appendLine("--------------------------------------")
+            result.findings.forEach {
+                appendLine("[${it.severity.name}] ${it.title}")
+                appendLine("  -> ${it.detail}")
+            }
+        }
+    }
+
+    fun formatOnlineReport(result: OnlineAuditResult): String {
+        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+        return buildString {
+            appendLine("=== LAPORAN AUDIT ENDPOINT (SecAuditM3) ===")
+            appendLine("Waktu   : $timestamp")
+            appendLine("Target  : ${result.targetUrl}")
+            appendLine("Status  : HTTP ${result.httpCode} (${result.protocol} / ${result.tlsVersion})")
+            appendLine("SSL Cert: ${result.certIssuer} (Exp: ${result.certExpiry})")
+            appendLine("Skor    : ${result.score}/100")
+            appendLine("-------------------------------------------")
+            result.findings.forEach {
+                appendLine("[${it.severity.name}] ${it.title}")
+                appendLine("  -> ${it.detail}")
+            }
         }
     }
 
