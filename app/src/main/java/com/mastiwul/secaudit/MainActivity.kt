@@ -19,11 +19,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,9 +33,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
@@ -45,6 +49,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -68,6 +73,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
@@ -85,8 +91,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -159,6 +168,7 @@ fun PinLockScreen(expectedPin: String, onUnlocked: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .background(CyberBg)
+            .imePadding()
             .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -237,7 +247,8 @@ fun SecAuditApp(
     onPinUpdated: (String?) -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Offline", "Online", "Rule & About")
+    var showAboutDialog by remember { mutableStateOf(false) }
+    val tabs = listOf("Offline", "Online", "Rule")
 
     Scaffold(
         containerColor = CyberBg,
@@ -267,6 +278,15 @@ fun SecAuditApp(
                             )
                         }
                     }
+                },
+                actions = {
+                    IconButton(onClick = { showAboutDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "About & Version History",
+                            tint = CyberAccent
+                        )
+                    }
                 }
             )
         },
@@ -276,7 +296,7 @@ fun SecAuditApp(
                     val icon = when (index) {
                         0 -> Icons.Default.Security
                         1 -> Icons.Default.Language
-                        else -> Icons.Default.Info
+                        else -> Icons.Default.Checklist
                     }
                     NavigationBarItem(
                         selected = selectedTab == index,
@@ -299,14 +319,93 @@ fun SecAuditApp(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
         ) {
             when (selectedTab) {
                 0 -> OfflineAuditTab()
                 1 -> OnlineAuditTab()
-                2 -> RulesAndAboutTab(currentPin = currentPin, onPinUpdated = onPinUpdated)
+                2 -> RulesTab(currentPin = currentPin, onPinUpdated = onPinUpdated)
             }
         }
     }
+
+    if (showAboutDialog) {
+        AboutHistoryDialog(onDismiss = { showAboutDialog = false })
+    }
+}
+
+@Composable
+fun AboutHistoryDialog(onDismiss: () -> Unit) {
+    val history = remember {
+        listOf(
+            VersionLog(
+                version = "v${BuildConfig.VERSION_NAME}",
+                date = "2026-12-25",
+                notes = "Fix hasil pencarian tidak tertutup keyboard (imePadding), About & Version History dipindah ke ikon info kanan atas."
+            ),
+            VersionLog(
+                version = "v1.0.2",
+                date = "2026-12-25",
+                notes = "Pencarian APK ringkas (tidak dijembreng), filter User/Sistem/Semua, dan scan file .apk/.xapk/.apks."
+            ),
+            VersionLog(
+                version = "v1.0.1",
+                date = "2026-12-25",
+                notes = "Inspeksi detail sertifikat X.509/TLS, Ekspor & Share Laporan Audit, serta PIN Lock terenkripsi."
+            )
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CyberSurface,
+        titleContentColor = Color.White,
+        textContentColor = CyberTextDim,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Shield, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(22.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("About & Version History", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column {
+                    Text("SecAuditM3", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = CyberAccent)
+                    Text("Developer: Mas Tiwul", color = Color.White, fontSize = 13.sp)
+                    Text(
+                        "Versi: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+                        color = CyberTextDim,
+                        fontSize = 12.sp
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                history.forEach { log ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CyberCard),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text(
+                                "${log.version} • ${log.date}",
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(log.notes, color = CyberTextDim, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup", color = CyberAccent, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 private enum class AppFilterType(val label: String) {
@@ -319,6 +418,9 @@ private enum class AppFilterType(val label: String) {
 fun OfflineAuditTab() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     var searchQuery by remember { mutableStateOf("") }
     var filterType by remember { mutableStateOf(AppFilterType.USER) }
     var allApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
@@ -331,6 +433,8 @@ fun OfflineAuditTab() {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            keyboardController?.hide()
+            focusManager.clearFocus()
             scope.launch {
                 isScanning = true
                 scanError = null
@@ -370,6 +474,7 @@ fun OfflineAuditTab() {
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
@@ -430,6 +535,13 @@ fun OfflineAuditTab() {
                     }
                 },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                    }
+                ),
                 shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = CyberAccent,
@@ -477,6 +589,8 @@ fun OfflineAuditTab() {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
+                                keyboardController?.hide()
+                                focusManager.clearFocus()
                                 scope.launch {
                                     isScanning = true
                                     scanError = null
@@ -565,8 +679,6 @@ fun OfflineAuditTab() {
                 StaggeredFindingCard(finding = finding, index = idx)
             }
         }
-
-        item { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
@@ -574,6 +686,9 @@ fun OfflineAuditTab() {
 fun OnlineAuditTab() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
     var urlInput by remember { mutableStateOf("https://cloudflare.com") }
     var isChecking by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<OnlineAuditResult?>(null) }
@@ -582,6 +697,7 @@ fun OnlineAuditTab() {
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
@@ -603,6 +719,13 @@ fun OnlineAuditTab() {
                 onValueChange = { urlInput = it },
                 label = { Text("URL Endpoint / Domain", color = CyberTextDim) },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                    }
+                ),
                 shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = CyberAccent,
@@ -616,6 +739,8 @@ fun OnlineAuditTab() {
             Button(
                 onClick = {
                     if (urlInput.isNotBlank()) {
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
                         scope.launch {
                             isChecking = true
                             result = SecurityAuditor.auditEndpoint(urlInput)
@@ -658,13 +783,11 @@ fun OnlineAuditTab() {
                 StaggeredFindingCard(finding = finding, index = idx)
             }
         }
-
-        item { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
 @Composable
-fun RulesAndAboutTab(
+fun RulesTab(
     currentPin: String?,
     onPinUpdated: (String?) -> Unit
 ) {
@@ -690,21 +813,6 @@ fun RulesAndAboutTab(
         )
     }
 
-    val history = remember {
-        listOf(
-            VersionLog(
-                version = "v${BuildConfig.VERSION_NAME}",
-                date = "2026-12-25",
-                notes = "Pencarian APK ringkas (tidak dijembreng), filter User/Sistem/Semua, dan scan file .apk/.xapk/.apks."
-            ),
-            VersionLog(
-                version = "v1.0.1",
-                date = "2026-12-25",
-                notes = "Inspeksi detail sertifikat X.509/TLS, Ekspor & Share Laporan Audit, serta PIN Lock terenkripsi."
-            )
-        )
-    }
-
     val doneCount = rules.count { it.checked }
     val progress = if (rules.isNotEmpty()) doneCount.toFloat() / rules.size else 0f
 
@@ -712,6 +820,7 @@ fun RulesAndAboutTab(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
@@ -861,37 +970,6 @@ fun RulesAndAboutTab(
                 }
             }
         }
-
-        item {
-            Spacer(modifier = Modifier.height(8.dp))
-            Text("About & Version History", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-        }
-
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = CyberCard),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("SecAuditM3", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = CyberAccent)
-                    Text("Developer: Mas Tiwul", color = Color.White, fontSize = 13.sp)
-                    Text(
-                        "Versi: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
-                        color = CyberTextDim,
-                        fontSize = 12.sp
-                    )
-                    history.forEach { log ->
-                        Column {
-                            Text("${log.version} (${log.date})", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Text(log.notes, color = CyberTextDim, fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
-        }
-
-        item { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
