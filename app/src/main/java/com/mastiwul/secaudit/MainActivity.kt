@@ -7,7 +7,9 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -32,7 +34,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
@@ -49,7 +53,10 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -302,25 +309,61 @@ fun SecAuditApp(
     }
 }
 
+private enum class AppFilterType(val label: String) {
+    USER("User"),
+    SYSTEM("Sistem"),
+    ALL("Semua")
+}
+
 @Composable
 fun OfflineAuditTab() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var searchQuery by remember { mutableStateOf("") }
-    var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
-    var isLoadingApps by remember { mutableStateOf(true) }
+    var filterType by remember { mutableStateOf(AppFilterType.USER) }
+    var allApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
     var isScanning by remember { mutableStateOf(false) }
+    var scanError by remember { mutableStateOf<String?>(null) }
     var auditResult by remember { mutableStateOf<ApkAuditResult?>(null) }
     val selfChecks = remember { SecurityAuditor.checkSelfIntegrity(context) }
 
-    LaunchedEffect(Unit) {
-        installedApps = SecurityAuditor.getInstalledApps(context)
-        isLoadingApps = false
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isScanning = true
+                scanError = null
+                try {
+                    auditResult = SecurityAuditor.auditArchiveUri(context, uri)
+                } catch (e: Exception) {
+                    scanError = e.localizedMessage ?: "Gagal memindai file."
+                    auditResult = null
+                }
+                isScanning = false
+            }
+        }
     }
 
-    val filteredApps = installedApps.filter {
-        it.appName.contains(searchQuery, ignoreCase = true) ||
-            it.packageName.contains(searchQuery, ignoreCase = true)
+    LaunchedEffect(Unit) {
+        allApps = SecurityAuditor.getAllInstalledApps(context)
+    }
+
+    val filteredApps = remember(allApps, searchQuery, filterType) {
+        if (searchQuery.isBlank()) {
+            emptyList()
+        } else {
+            allApps.filter { app ->
+                val matchFilter = when (filterType) {
+                    AppFilterType.USER -> !app.isSystemApp
+                    AppFilterType.SYSTEM -> app.isSystemApp
+                    AppFilterType.ALL -> true
+                }
+                val matchQuery = app.appName.contains(searchQuery, ignoreCase = true) ||
+                    app.packageName.contains(searchQuery, ignoreCase = true)
+                matchFilter && matchQuery
+            }
+        }
     }
 
     LazyColumn(
@@ -341,6 +384,135 @@ fun OfflineAuditTab() {
 
         itemsIndexed(selfChecks) { index, finding ->
             StaggeredFindingCard(finding = finding, index = index)
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Audit APK Offline",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+                OutlinedButton(
+                    onClick = {
+                        filePickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Scan File", color = CyberAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Text(
+                "Mendukung file .apk, .xapk, .apks atau cari aplikasi terpasang.",
+                color = CyberTextDim,
+                fontSize = 11.sp
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Ketik nama / package APK untuk mencari...", color = CyberTextDim, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = CyberAccent) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Hapus", tint = CyberTextDim)
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = CyberAccent,
+                    unfocusedBorderColor = Color(0xFF28374E),
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppFilterType.entries.forEach { type ->
+                    val selected = filterType == type
+                    FilterChip(
+                        selected = selected,
+                        onClick = { filterType = type },
+                        label = { Text(type.label, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyberAccent.copy(alpha = 0.2f),
+                            selectedLabelColor = CyberAccent,
+                            containerColor = CyberCard,
+                            labelColor = CyberTextDim
+                        )
+                    )
+                }
+            }
+        }
+
+        if (searchQuery.isNotBlank()) {
+            if (filteredApps.isEmpty()) {
+                item {
+                    Text(
+                        "Tidak ada aplikasi yang cocok dengan \"$searchQuery\" pada filter ${filterType.label}.",
+                        color = CyberTextDim,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                }
+            } else {
+                itemsIndexed(filteredApps) { _, app ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CyberCard),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                scope.launch {
+                                    isScanning = true
+                                    scanError = null
+                                    auditResult = SecurityAuditor.auditPackage(context, app.packageName)
+                                    isScanning = false
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(app.appName, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                Text(
+                                    "${app.packageName} • ${if (app.isSystemApp) "Sistem" else "User"}",
+                                    fontSize = 11.sp,
+                                    color = CyberTextDim,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            Text(
+                                "Scan",
+                                color = CyberAccent,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(CyberAccent.copy(alpha = 0.14f))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         if (isScanning) {
@@ -366,6 +538,15 @@ fun OfflineAuditTab() {
             }
         }
 
+        scanError?.let { err ->
+            item {
+                StaggeredFindingCard(
+                    finding = AuditFinding("Gagal Memindai", err, Severity.CRITICAL),
+                    index = 0
+                )
+            }
+        }
+
         auditResult?.let { result ->
             item {
                 ScoreHeaderCard(
@@ -382,82 +563,6 @@ fun OfflineAuditTab() {
             }
             itemsIndexed(result.findings) { idx, finding ->
                 StaggeredFindingCard(finding = finding, index = idx)
-            }
-        }
-
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                "Pilih APK untuk Diaudit (${filteredApps.size})",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Cari nama atau package APK...", color = CyberTextDim) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = CyberAccent) },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = CyberAccent,
-                    unfocusedBorderColor = Color(0xFF28374E),
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-
-        if (isLoadingApps) {
-            item {
-                Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = CyberAccent)
-                }
-            }
-        } else {
-            itemsIndexed(filteredApps) { _, app ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CyberCard),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            scope.launch {
-                                isScanning = true
-                                auditResult = SecurityAuditor.auditPackage(context, app.packageName)
-                                isScanning = false
-                            }
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(app.appName, fontWeight = FontWeight.SemiBold, color = Color.White)
-                            Text(
-                                app.packageName,
-                                fontSize = 11.sp,
-                                color = CyberTextDim,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                        Text(
-                            "Scan",
-                            color = CyberAccent,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(CyberAccent.copy(alpha = 0.14f))
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
-                }
             }
         }
 
@@ -590,12 +695,12 @@ fun RulesAndAboutTab(
             VersionLog(
                 version = "v${BuildConfig.VERSION_NAME}",
                 date = "2026-12-25",
-                notes = "Tahap 3: Inspeksi detail sertifikat X.509/TLS, Ekspor & Share Laporan Audit, serta PIN Lock terenkripsi."
+                notes = "Pencarian APK ringkas (tidak dijembreng), filter User/Sistem/Semua, dan scan file .apk/.xapk/.apks."
             ),
             VersionLog(
-                version = "v1.0.0",
+                version = "v1.0.1",
                 date = "2026-12-25",
-                notes = "Rilis awal SecAuditM3: Audit APK Offline, SSL/Headers Online, Self-Integrity, dan Checklist Anti-RE."
+                notes = "Inspeksi detail sertifikat X.509/TLS, Ekspor & Share Laporan Audit, serta PIN Lock terenkripsi."
             )
         )
     }
