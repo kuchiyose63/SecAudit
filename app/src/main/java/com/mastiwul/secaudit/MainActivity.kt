@@ -3,6 +3,7 @@ package com.mastiwul.secaudit
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -28,13 +29,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -51,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -75,6 +80,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mastiwul.secaudit.model.ApkAuditResult
@@ -108,7 +115,109 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme(colorScheme = CyberColorScheme) {
-                SecAuditApp()
+                SecAuditRoot()
+            }
+        }
+    }
+}
+
+@Composable
+fun SecAuditRoot() {
+    val context = LocalContext.current
+    var savedPin by remember { mutableStateOf(SecurityAuditor.getSavedPin(context)) }
+    var isUnlocked by remember { mutableStateOf(savedPin.isNullOrEmpty()) }
+
+    if (!isUnlocked && !savedPin.isNullOrEmpty()) {
+        PinLockScreen(
+            expectedPin = savedPin!!,
+            onUnlocked = { isUnlocked = true }
+        )
+    } else {
+        SecAuditApp(
+            currentPin = savedPin,
+            onPinUpdated = { newPin ->
+                SecurityAuditor.savePin(context, newPin)
+                savedPin = newPin
+            }
+        )
+    }
+}
+
+@Composable
+fun PinLockScreen(expectedPin: String, onUnlocked: () -> Unit) {
+    var inputPin by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CyberBg)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CyberSurface),
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(CyberAccent.copy(alpha = 0.15f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(28.dp))
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("SecAuditM3 Terkunci", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color.White)
+                Text("Masukkan PIN keamanan aplikasi", color = CyberTextDim, fontSize = 12.sp)
+                Spacer(modifier = Modifier.height(16.dp))
+                OutlinedTextField(
+                    value = inputPin,
+                    onValueChange = {
+                        if (it.length <= 8 && it.all { ch -> ch.isDigit() }) {
+                            inputPin = it
+                            errorMsg = null
+                        }
+                    },
+                    label = { Text("PIN (4-8 digit)", color = CyberTextDim) },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyberAccent,
+                        unfocusedBorderColor = Color(0xFF28374E),
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (errorMsg != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(errorMsg!!, color = CyberDanger, fontSize = 12.sp)
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(
+                    onClick = {
+                        if (inputPin == expectedPin) {
+                            onUnlocked()
+                        } else {
+                            errorMsg = "PIN salah, silakan coba lagi."
+                            inputPin = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CyberAccent, contentColor = Color(0xFF042117)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Text("Buka Kunci", fontWeight = FontWeight.Bold)
+                }
             }
         }
     }
@@ -116,7 +225,10 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SecAuditApp() {
+fun SecAuditApp(
+    currentPin: String?,
+    onPinUpdated: (String?) -> Unit
+) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("Offline", "Online", "Rule & About")
 
@@ -184,7 +296,7 @@ fun SecAuditApp() {
             when (selectedTab) {
                 0 -> OfflineAuditTab()
                 1 -> OnlineAuditTab()
-                2 -> RulesAndAboutTab()
+                2 -> RulesAndAboutTab(currentPin = currentPin, onPinUpdated = onPinUpdated)
             }
         }
     }
@@ -259,7 +371,13 @@ fun OfflineAuditTab() {
                 ScoreHeaderCard(
                     title = result.appName,
                     subtitle = "${result.packageName} • v${result.versionName}",
-                    score = result.score
+                    score = result.score,
+                    onCopyReport = {
+                        copyTextToClipboard(context, "Audit ${result.appName}", SecurityAuditor.formatApkReport(result))
+                    },
+                    onShareReport = {
+                        shareTextReport(context, "Laporan Audit ${result.appName}", SecurityAuditor.formatApkReport(result))
+                    }
                 )
             }
             itemsIndexed(result.findings) { idx, finding ->
@@ -349,6 +467,7 @@ fun OfflineAuditTab() {
 
 @Composable
 fun OnlineAuditTab() {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var urlInput by remember { mutableStateOf("https://cloudflare.com") }
     var isChecking by remember { mutableStateOf(false) }
@@ -369,7 +488,7 @@ fun OnlineAuditTab() {
                 fontSize = 16.sp
             )
             Text(
-                "Uji endpoint/domain milik sendiri (Cloudflare Workers, API, atau web).",
+                "Uji sertifikat TLS & header keamanan endpoint milik sendiri (Cloudflare Workers, API, atau web).",
                 color = CyberTextDim,
                 fontSize = 12.sp
             )
@@ -420,8 +539,14 @@ fun OnlineAuditTab() {
             item {
                 ScoreHeaderCard(
                     title = res.targetUrl,
-                    subtitle = "HTTP ${res.httpCode} • ${res.protocol} • ${res.responseTimeMs}ms",
-                    score = res.score
+                    subtitle = "HTTP ${res.httpCode} • ${res.tlsVersion} • ${res.responseTimeMs}ms",
+                    score = res.score,
+                    onCopyReport = {
+                        copyTextToClipboard(context, "Audit Online", SecurityAuditor.formatOnlineReport(res))
+                    },
+                    onShareReport = {
+                        shareTextReport(context, "Laporan Audit ${res.targetUrl}", SecurityAuditor.formatOnlineReport(res))
+                    }
                 )
             }
             itemsIndexed(res.findings) { idx, finding ->
@@ -434,8 +559,13 @@ fun OnlineAuditTab() {
 }
 
 @Composable
-fun RulesAndAboutTab() {
+fun RulesAndAboutTab(
+    currentPin: String?,
+    onPinUpdated: (String?) -> Unit
+) {
     val context = LocalContext.current
+    var pinInput by remember { mutableStateOf("") }
+
     val rules = remember {
         mutableStateListOf(
             ChecklistRule("1", "Manifest", "android:debuggable=\"false\" di build Release", true),
@@ -450,7 +580,8 @@ fun RulesAndAboutTab() {
             ChecklistRule("10", "Anti-RE", "Signature Verification (SHA-256) aktif", true),
             ChecklistRule("11", "Anti-RE", "Deteksi Debugger aktif", true),
             ChecklistRule("12", "Jaringan", "Certificate Pinning untuk API sensitif"),
-            ChecklistRule("13", "Rilis", "Push APK langsung ke GitHub Releases tanpa Artifact", true)
+            ChecklistRule("13", "Lokal", "Enkripsi data sensitif / PIN Lock aktif", !currentPin.isNullOrEmpty()),
+            ChecklistRule("14", "Rilis", "Push APK langsung ke GitHub Releases tanpa Artifact", true)
         )
     }
 
@@ -458,6 +589,11 @@ fun RulesAndAboutTab() {
         listOf(
             VersionLog(
                 version = "v${BuildConfig.VERSION_NAME}",
+                date = "2026-12-25",
+                notes = "Tahap 3: Inspeksi detail sertifikat X.509/TLS, Ekspor & Share Laporan Audit, serta PIN Lock terenkripsi."
+            ),
+            VersionLog(
+                version = "v1.0.0",
                 date = "2026-12-25",
                 notes = "Rilis awal SecAuditM3: Audit APK Offline, SSL/Headers Online, Self-Integrity, dan Checklist Anti-RE."
             )
@@ -475,6 +611,77 @@ fun RulesAndAboutTab() {
     ) {
         item {
             Spacer(modifier = Modifier.height(8.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CyberCard),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "Kunci Aplikasi (Encrypted PIN)",
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        if (currentPin.isNullOrEmpty()) "Status: Belum dipasang" else "Status: PIN Aktif (AES-256 Encrypted)",
+                        color = if (currentPin.isNullOrEmpty()) CyberTextDim else CyberAccent,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = pinInput,
+                            onValueChange = {
+                                if (it.length <= 8 && it.all { ch -> ch.isDigit() }) pinInput = it
+                            },
+                            placeholder = { Text("4-8 digit PIN baru", color = CyberTextDim, fontSize = 12.sp) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            singleLine = true,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = CyberAccent,
+                                unfocusedBorderColor = Color(0xFF28374E),
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                if (pinInput.length >= 4) {
+                                    onPinUpdated(pinInput)
+                                    pinInput = ""
+                                    Toast.makeText(context, "PIN berhasil disimpan!", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "Minimal 4 digit angka", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = CyberAccent, contentColor = Color(0xFF042117)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Set", fontWeight = FontWeight.Bold)
+                        }
+                        if (!currentPin.isNullOrEmpty()) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    onPinUpdated(null)
+                                    Toast.makeText(context, "PIN dinonaktifkan", Toast.LENGTH_SHORT).show()
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Hapus", color = CyberDanger, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberCard),
                 shape = RoundedCornerShape(14.dp),
@@ -501,9 +708,7 @@ fun RulesAndAboutTab() {
                                         appendLine("$mark [${it.category}] ${it.text}")
                                     }
                                 }
-                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cb.setPrimaryClip(ClipData.newPlainText("Checklist", text))
-                                Toast.makeText(context, "Checklist disalin!", Toast.LENGTH_SHORT).show()
+                                copyTextToClipboard(context, "Checklist", text)
                             }
                         ) {
                             Row(
@@ -563,7 +768,7 @@ fun RulesAndAboutTab() {
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("SecAuditM3", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = CyberAccent)
                     Text("Developer: Mas Tiwul", color = Color.White, fontSize = 13.sp)
                     Text(
@@ -571,10 +776,11 @@ fun RulesAndAboutTab() {
                         color = CyberTextDim,
                         fontSize = 12.sp
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
                     history.forEach { log ->
-                        Text("${log.version} (${log.date})", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text(log.notes, color = CyberTextDim, fontSize = 12.sp)
+                        Column {
+                            Text("${log.version} (${log.date})", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(log.notes, color = CyberTextDim, fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -585,7 +791,13 @@ fun RulesAndAboutTab() {
 }
 
 @Composable
-fun ScoreHeaderCard(title: String, subtitle: String, score: Int) {
+fun ScoreHeaderCard(
+    title: String,
+    subtitle: String,
+    score: Int,
+    onCopyReport: () -> Unit,
+    onShareReport: () -> Unit
+) {
     val badgeColor = when {
         score >= 80 -> CyberAccent
         score >= 55 -> CyberWarn
@@ -597,28 +809,61 @@ fun ScoreHeaderCard(title: String, subtitle: String, score: Int) {
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 15.sp)
-                Text(subtitle, color = CyberTextDim, fontSize = 11.sp)
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(54.dp)
-                    .clip(CircleShape)
-                    .background(badgeColor.copy(alpha = 0.16f))
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    "$score",
-                    color = badgeColor,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 18.sp
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 15.sp)
+                    Text(subtitle, color = CyberTextDim, fontSize = 11.sp)
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor.copy(alpha = 0.16f))
+                ) {
+                    Text(
+                        "$score",
+                        color = badgeColor,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 18.sp
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    color = CyberCard,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable { onCopyReport() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Salin Laporan", color = Color.White, fontSize = 11.sp)
+                    }
+                }
+                Surface(
+                    color = CyberCard,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable { onShareReport() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Bagikan", color = Color.White, fontSize = 11.sp)
+                    }
+                }
             }
         }
     }
@@ -668,4 +913,19 @@ fun StaggeredFindingCard(finding: AuditFinding, index: Int) {
             }
         }
     }
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cb.setPrimaryClip(ClipData.newPlainText(label, text))
+    Toast.makeText(context, "$label disalin ke clipboard!", Toast.LENGTH_SHORT).show()
+}
+
+private fun shareTextReport(context: Context, subject: String, body: String) {
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, subject)
+        putExtra(Intent.EXTRA_TEXT, body)
+    }
+    context.startActivity(Intent.createChooser(intent, "Bagikan Laporan Audit"))
 }
