@@ -1,7 +1,6 @@
 name: Build & Release SecAuditM3
 
 on:
-    branches: [ main, master ]
   workflow_dispatch:
 
 permissions:
