@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer Shield -->
+    <path
+        android:fillColor="#00E5A0"
+        android:pathData="M54,24L32,33v17c0,14.2 9.4,27.4 22,31c12.6,-3.6 22,-16.8 22,-31V33L54,24z" />
+    <!-- Inner Shield Cutout -->
+    <path
+        android:fillColor="#0B1320"
+        android:pathData="M54,29.5L37,36.5v13.5c0,11.1 7.2,21.5 17,24.6c9.8,-3.1 17,-13.5 17,-24.6V36.5L54,29.5z" />
+    <!-- Radar / Scan Checkmark -->
+    <path
+        android:fillColor="#00E5A0"
+        android:pathData="M50.2,61.2L42.5,53.5l3,-3l4.7,4.7l11.3,-11.3l3,3L50.2,61.2z" />
+</vector>
