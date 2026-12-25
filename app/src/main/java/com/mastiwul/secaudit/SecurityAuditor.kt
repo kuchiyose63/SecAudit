@@ -5,8 +5,10 @@ import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Debug
+import android.provider.OpenableColumns
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.mastiwul.secaudit.model.ApkAuditResult
@@ -18,12 +20,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
 
 object SecurityAuditor {
 
@@ -35,9 +40,6 @@ object SecurityAuditor {
             .build()
     }
 
-    /**
-     * Penyimpanan PIN terenkripsi menggunakan AndroidX Security Crypto.
-     */
     fun getSecurePrefs(context: Context): SharedPreferences {
         return try {
             val masterKey = MasterKey.Builder(context)
@@ -69,9 +71,6 @@ object SecurityAuditor {
         editor.apply()
     }
 
-    /**
-     * Cek integritas dasar aplikasi SecAuditM3 sendiri (Anti-Tamper & Debugger).
-     */
     fun checkSelfIntegrity(context: Context): List<AuditFinding> {
         val list = mutableListOf<AuditFinding>()
         val isDebugging = Debug.isDebuggerConnected() || Debug.waitingForDebugger()
@@ -107,9 +106,9 @@ object SecurityAuditor {
     }
 
     /**
-     * Mengambil daftar aplikasi yang terpasang (diutamakan non-system).
+     * Mengambil daftar semua aplikasi (User & Sistem) untuk difilter di UI.
      */
-    suspend fun getInstalledApps(context: Context, includeSystem: Boolean = false): List<InstalledAppItem> =
+    suspend fun getAllInstalledApps(context: Context): List<InstalledAppItem> =
         withContext(Dispatchers.IO) {
             val pm = context.packageManager
             val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -122,7 +121,6 @@ object SecurityAuditor {
             packages.mapNotNull { pkg ->
                 val appInfo = pkg.applicationInfo ?: return@mapNotNull null
                 val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                if (!includeSystem && isSystem) return@mapNotNull null
                 InstalledAppItem(
                     appName = appInfo.loadLabel(pm).toString(),
                     packageName = pkg.packageName,
@@ -133,7 +131,7 @@ object SecurityAuditor {
         }
 
     /**
-     * Audit keamanan statis APK yang terpasang di HP.
+     * Audit APK yang sudah terpasang di HP.
      */
     suspend fun auditPackage(context: Context, packageName: String): ApkAuditResult =
         withContext(Dispatchers.IO) {
@@ -151,147 +149,204 @@ object SecurityAuditor {
                 pm.getPackageInfo(packageName, flags or PackageManager.GET_SIGNATURES)
             }
 
-            val appInfo = pkgInfo.applicationInfo
-            val appName = appInfo?.loadLabel(pm)?.toString() ?: packageName
-            val versionName = pkgInfo.versionName ?: "-"
-            val appFlags = appInfo?.flags ?: 0
-
-            val findings = mutableListOf<AuditFinding>()
-            var score = 100
-
-            // 1. Cek android:debuggable
-            val isDebuggable = (appFlags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-            if (isDebuggable) {
-                score -= 30
-                findings.add(
-                    AuditFinding(
-                        "android:debuggable = true",
-                        "Berbahaya di build rilis. APK mudah di-attach debugger & diinspeksi.",
-                        Severity.CRITICAL
-                    )
-                )
-            } else {
-                findings.add(
-                    AuditFinding(
-                        "android:debuggable = false",
-                        "Aman. Mode debug dimatikan.",
-                        Severity.SAFE
-                    )
-                )
-            }
-
-            // 2. Cek android:allowBackup
-            val allowBackup = (appFlags and ApplicationInfo.FLAG_ALLOW_BACKUP) != 0
-            if (allowBackup) {
-                score -= 15
-                findings.add(
-                    AuditFinding(
-                        "android:allowBackup = true",
-                        "Data lokal berpotensi ikut ter-backup. Disarankan false untuk data sensitif.",
-                        Severity.WARNING
-                    )
-                )
-            } else {
-                findings.add(
-                    AuditFinding(
-                        "android:allowBackup = false",
-                        "Aman. Backup data otomatis dinonaktifkan.",
-                        Severity.SAFE
-                    )
-                )
-            }
-
-            // 3. Cek exported components
-            val exportedActivities = pkgInfo.activities?.count { it.exported } ?: 0
-            val exportedServices = pkgInfo.services?.count { it.exported } ?: 0
-            val exportedReceivers = pkgInfo.receivers?.count { it.exported } ?: 0
-            val totalExported = exportedActivities + exportedServices + exportedReceivers
-            if (totalExported > 4) {
-                score -= 15
-                findings.add(
-                    AuditFinding(
-                        "Komponen Exported ($totalExported)",
-                        "Activity: $exportedActivities, Service: $exportedServices, Receiver: $exportedReceivers. Pastikan semuanya memang perlu diakses app lain.",
-                        Severity.WARNING
-                    )
-                )
-            } else {
-                findings.add(
-                    AuditFinding(
-                        "Komponen Exported ($totalExported)",
-                        "Activity: $exportedActivities, Service: $exportedServices, Receiver: $exportedReceivers.",
-                        Severity.SAFE
-                    )
-                )
-            }
-
-            // 4. Cek Permission Sensitif
-            val requested = pkgInfo.requestedPermissions?.toList() ?: emptyList()
-            val sensitiveList = listOf(
-                "READ_SMS",
-                "READ_CONTACTS",
-                "RECORD_AUDIO",
-                "CAMERA",
-                "ACCESS_FINE_LOCATION",
-                "READ_CALL_LOG",
-                "WRITE_EXTERNAL_STORAGE",
-                "SYSTEM_ALERT_WINDOW",
-                "QUERY_ALL_PACKAGES"
-            )
-            val matchedSensitive = requested.filter { perm ->
-                sensitiveList.any { perm.endsWith(it) }
-            }.map { it.substringAfterLast('.') }.distinct()
-
-            if (matchedSensitive.size >= 4) {
-                score -= 15
-                findings.add(
-                    AuditFinding(
-                        "Izin Sensitif (${matchedSensitive.size})",
-                        matchedSensitive.joinToString(", "),
-                        Severity.WARNING
-                    )
-                )
-            } else if (matchedSensitive.isNotEmpty()) {
-                findings.add(
-                    AuditFinding(
-                        "Izin Sensitif (${matchedSensitive.size})",
-                        matchedSensitive.joinToString(", "),
-                        Severity.WARNING
-                    )
-                )
-            } else {
-                findings.add(
-                    AuditFinding(
-                        "Izin Sensitif (0)",
-                        "Tidak meminta izin berbahaya utama.",
-                        Severity.SAFE
-                    )
-                )
-            }
-
-            // 5. SHA-256 Signature
-            val sha256 = getSignatureSha256(context, packageName)
-            findings.add(
-                AuditFinding(
-                    "Sertifikat Signing (SHA-256)",
-                    sha256,
-                    Severity.SAFE
-                )
-            )
-
-            ApkAuditResult(
-                appName = appName,
-                packageName = packageName,
-                versionName = versionName,
-                sha256Signature = sha256,
-                score = score.coerceIn(0, 100),
-                findings = findings
-            )
+            evaluatePackageInfo(pm, pkgInfo, pkgInfo.applicationInfo?.loadLabel(pm)?.toString() ?: packageName, getSignatureSha256(context, packageName))
         }
 
     /**
-     * Audit pasif SSL/TLS, Sertifikat X.509 & HTTP Security Headers untuk endpoint milik sendiri.
+     * Audit langsung dari file .apk, .xapk, atau .apks di penyimpanan HP.
      */
+    suspend fun auditArchiveUri(context: Context, uri: Uri): ApkAuditResult =
+        withContext(Dispatchers.IO) {
+            val tempDir = File(context.cacheDir, "audit_tmp").apply { mkdirs() }
+            val fileName = getDisplayName(context, uri) ?: "selected.apk"
+            val lowerName = fileName.lowercase(Locale.ROOT)
+            val copiedFile = File(tempDir, "input_pkg")
+
+            try {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(copiedFile).use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: throw IllegalStateException("Tidak dapat membaca file yang dipilih.")
+
+                val targetApk: File = if (lowerName.endsWith(".xapk") || lowerName.endsWith(".apks") || lowerName.endsWith(".zip")) {
+                    extractBaseApkFromBundle(copiedFile, tempDir)
+                        ?: throw IllegalStateException("Tidak ditemukan file .apk di dalam bundel $fileName.")
+                } else {
+                    copiedFile
+                }
+
+                val pm = context.packageManager
+                val flags = PackageManager.GET_ACTIVITIES or
+                    PackageManager.GET_SERVICES or
+                    PackageManager.GET_RECEIVERS or
+                    PackageManager.GET_PERMISSIONS
+
+                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val sigFlag = PackageManager.GET_SIGNING_CERTIFICATES.toLong()
+                    pm.getPackageArchiveInfo(
+                        targetApk.absolutePath,
+                        PackageManager.PackageInfoFlags.of(flags.toLong() or sigFlag)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(targetApk.absolutePath, flags or PackageManager.GET_SIGNATURES)
+                } ?: throw IllegalStateException("Gagal membaca metadata APK dari file $fileName.")
+
+                pkgInfo.applicationInfo?.sourceDir = targetApk.absolutePath
+                pkgInfo.applicationInfo?.publicSourceDir = targetApk.absolutePath
+
+                val sha256 = extractSignatureSha256FromPackageInfo(pkgInfo)
+                val label = pkgInfo.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: fileName
+                val result = evaluatePackageInfo(pm, pkgInfo, label, sha256)
+
+                val extraFinding = AuditFinding(
+                    "Sumber File",
+                    "$fileName (${if (targetApk != copiedFile) "Diekstrak dari bundel" else "APK Tunggal"})",
+                    Severity.SAFE
+                )
+                result.copy(findings = listOf(extraFinding) + result.findings)
+            } finally {
+                tempDir.deleteRecursively()
+            }
+        }
+
+    private fun extractBaseApkFromBundle(bundleFile: File, outDir: File): File? {
+        var firstApk: File? = null
+        var baseApk: File? = null
+        ZipInputStream(bundleFile.inputStream()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val name = entry.name.lowercase(Locale.ROOT)
+                if (!entry.isDirectory && name.endsWith(".apk")) {
+                    val outFile = File(outDir, File(entry.name).name)
+                    FileOutputStream(outFile).use { fos ->
+                        zis.copyTo(fos)
+                    }
+                    if (firstApk == null) firstApk = outFile
+                    if (name.contains("base") || !name.contains("split_")) {
+                        baseApk = outFile
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        return baseApk ?: firstApk
+    }
+
+    private fun getDisplayName(context: Context, uri: Uri): String? {
+        return context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+    }
+
+    private fun evaluatePackageInfo(
+        pm: PackageManager,
+        pkgInfo: PackageInfo,
+        appName: String,
+        sha256: String
+    ): ApkAuditResult {
+        val versionName = pkgInfo.versionName ?: "-"
+        val appFlags = pkgInfo.applicationInfo?.flags ?: 0
+
+        val findings = mutableListOf<AuditFinding>()
+        var score = 100
+
+        // 1. Cek android:debuggable
+        val isDebuggable = (appFlags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            score -= 30
+            findings.add(
+                AuditFinding(
+                    "android:debuggable = true",
+                    "Berbahaya di build rilis. APK mudah di-attach debugger & diinspeksi.",
+                    Severity.CRITICAL
+                )
+            )
+        } else {
+            findings.add(AuditFinding("android:debuggable = false", "Aman. Mode debug dimatikan.", Severity.SAFE))
+        }
+
+        // 2. Cek android:allowBackup
+        val allowBackup = (appFlags and ApplicationInfo.FLAG_ALLOW_BACKUP) != 0
+        if (allowBackup) {
+            score -= 15
+            findings.add(
+                AuditFinding(
+                    "android:allowBackup = true",
+                    "Data lokal berpotensi ikut ter-backup. Disarankan false untuk data sensitif.",
+                    Severity.WARNING
+                )
+            )
+        } else {
+            findings.add(AuditFinding("android:allowBackup = false", "Aman. Backup data otomatis dinonaktifkan.", Severity.SAFE))
+        }
+
+        // 3. Cek exported components
+        val exportedActivities = pkgInfo.activities?.count { it.exported } ?: 0
+        val exportedServices = pkgInfo.services?.count { it.exported } ?: 0
+        val exportedReceivers = pkgInfo.receivers?.count { it.exported } ?: 0
+        val totalExported = exportedActivities + exportedServices + exportedReceivers
+        if (totalExported > 4) {
+            score -= 15
+            findings.add(
+                AuditFinding(
+                    "Komponen Exported ($totalExported)",
+                    "Activity: $exportedActivities, Service: $exportedServices, Receiver: $exportedReceivers. Pastikan semuanya memang perlu diakses app lain.",
+                    Severity.WARNING
+                )
+            )
+        } else {
+            findings.add(
+                AuditFinding(
+                    "Komponen Exported ($totalExported)",
+                    "Activity: $exportedActivities, Service: $exportedServices, Receiver: $exportedReceivers.",
+                    Severity.SAFE
+                )
+            )
+        }
+
+        // 4. Cek Permission Sensitif
+        val requested = pkgInfo.requestedPermissions?.toList() ?: emptyList()
+        val sensitiveList = listOf(
+            "READ_SMS",
+            "READ_CONTACTS",
+            "RECORD_AUDIO",
+            "CAMERA",
+            "ACCESS_FINE_LOCATION",
+            "READ_CALL_LOG",
+            "WRITE_EXTERNAL_STORAGE",
+            "SYSTEM_ALERT_WINDOW",
+            "QUERY_ALL_PACKAGES"
+        )
+        val matchedSensitive = requested.filter { perm ->
+            sensitiveList.any { perm.endsWith(it) }
+        }.map { it.substringAfterLast('.') }.distinct()
+
+        if (matchedSensitive.size >= 4) {
+            score -= 15
+            findings.add(AuditFinding("Izin Sensitif (${matchedSensitive.size})", matchedSensitive.joinToString(", "), Severity.WARNING))
+        } else if (matchedSensitive.isNotEmpty()) {
+            findings.add(AuditFinding("Izin Sensitif (${matchedSensitive.size})", matchedSensitive.joinToString(", "), Severity.WARNING))
+        } else {
+            findings.add(AuditFinding("Izin Sensitif (0)", "Tidak meminta izin berbahaya utama.", Severity.SAFE))
+        }
+
+        // 5. SHA-256 Signature
+        findings.add(AuditFinding("Sertifikat Signing (SHA-256)", sha256, Severity.SAFE))
+
+        return ApkAuditResult(
+            appName = appName,
+            packageName = pkgInfo.packageName ?: "-",
+            versionName = versionName,
+            sha256Signature = sha256,
+            score = score.coerceIn(0, 100),
+            findings = findings
+        )
+    }
+
     suspend fun auditEndpoint(rawUrl: String): OnlineAuditResult = withContext(Dispatchers.IO) {
         val normalizedUrl = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
             rawUrl.trim()
@@ -304,13 +359,7 @@ object SecurityAuditor {
 
         if (normalizedUrl.startsWith("http://")) {
             score -= 35
-            findings.add(
-                AuditFinding(
-                    "Tidak Menggunakan HTTPS",
-                    "Koneksi HTTP biasa rentan disadap (MitM).",
-                    Severity.CRITICAL
-                )
-            )
+            findings.add(AuditFinding("Tidak Menggunakan HTTPS", "Koneksi HTTP biasa rentan disadap (MitM).", Severity.CRITICAL))
         }
 
         val request = Request.Builder()
@@ -361,72 +410,36 @@ object SecurityAuditor {
                     }
                 }
 
-                // Cek Strict-Transport-Security (HSTS)
                 val hsts = headers["Strict-Transport-Security"]
                 if (hsts.isNullOrBlank()) {
                     score -= 15
-                    findings.add(
-                        AuditFinding(
-                            "HSTS Tidak Ada",
-                            "Header Strict-Transport-Security belum dipasang.",
-                            Severity.WARNING
-                        )
-                    )
+                    findings.add(AuditFinding("HSTS Tidak Ada", "Header Strict-Transport-Security belum dipasang.", Severity.WARNING))
                 } else {
-                    findings.add(
-                        AuditFinding("HSTS Aktif", hsts, Severity.SAFE)
-                    )
+                    findings.add(AuditFinding("HSTS Aktif", hsts, Severity.SAFE))
                 }
 
-                // Cek Content-Security-Policy (CSP)
                 val csp = headers["Content-Security-Policy"]
                 if (csp.isNullOrBlank()) {
                     score -= 15
-                    findings.add(
-                        AuditFinding(
-                            "CSP Tidak Ada",
-                            "Header Content-Security-Policy belum terdeteksi.",
-                            Severity.WARNING
-                        )
-                    )
+                    findings.add(AuditFinding("CSP Tidak Ada", "Header Content-Security-Policy belum terdeteksi.", Severity.WARNING))
                 } else {
-                    findings.add(
-                        AuditFinding("CSP Aktif", csp.take(100), Severity.SAFE)
-                    )
+                    findings.add(AuditFinding("CSP Aktif", csp.take(100), Severity.SAFE))
                 }
 
-                // Cek X-Content-Type-Options
                 val xcto = headers["X-Content-Type-Options"]
                 if (xcto.equals("nosniff", ignoreCase = true)) {
-                    findings.add(
-                        AuditFinding("X-Content-Type-Options: nosniff", "Melindungi dari MIME-sniffing.", Severity.SAFE)
-                    )
+                    findings.add(AuditFinding("X-Content-Type-Options: nosniff", "Melindungi dari MIME-sniffing.", Severity.SAFE))
                 } else {
                     score -= 10
-                    findings.add(
-                        AuditFinding(
-                            "X-Content-Type-Options Kurang",
-                            "Disarankan set ke 'nosniff'.",
-                            Severity.WARNING
-                        )
-                    )
+                    findings.add(AuditFinding("X-Content-Type-Options Kurang", "Disarankan set ke 'nosniff'.", Severity.WARNING))
                 }
 
-                // Cek X-Frame-Options
                 val xfo = headers["X-Frame-Options"]
                 if (xfo.isNullOrBlank()) {
                     score -= 10
-                    findings.add(
-                        AuditFinding(
-                            "X-Frame-Options Tidak Ada",
-                            "Disarankan DENY atau SAMEORIGIN untuk cegah clickjacking.",
-                            Severity.WARNING
-                        )
-                    )
+                    findings.add(AuditFinding("X-Frame-Options Tidak Ada", "Disarankan DENY atau SAMEORIGIN untuk cegah clickjacking.", Severity.WARNING))
                 } else {
-                    findings.add(
-                        AuditFinding("X-Frame-Options: $xfo", "Perlindungan clickjacking aktif.", Severity.SAFE)
-                    )
+                    findings.add(AuditFinding("X-Frame-Options: $xfo", "Perlindungan clickjacking aktif.", Severity.SAFE))
                 }
 
                 OnlineAuditResult(
@@ -452,13 +465,7 @@ object SecurityAuditor {
                 certExpiry = "-",
                 responseTimeMs = elapsed,
                 score = 0,
-                findings = listOf(
-                    AuditFinding(
-                        "Koneksi Gagal",
-                        e.localizedMessage ?: "Tidak dapat terhubung ke server.",
-                        Severity.CRITICAL
-                    )
-                )
+                findings = listOf(AuditFinding("Koneksi Gagal", e.localizedMessage ?: "Tidak dapat terhubung ke server.", Severity.CRITICAL))
             )
         }
     }
@@ -499,8 +506,21 @@ object SecurityAuditor {
     private fun getSignatureSha256(context: Context, packageName: String): String {
         return try {
             val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+            }
+            extractSignatureSha256FromPackageInfo(info)
+        } catch (e: Exception) {
+            "UNAVAILABLE"
+        }
+    }
+
+    private fun extractSignatureSha256FromPackageInfo(info: PackageInfo): String {
+        return try {
             val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
                 val signingInfo = info.signingInfo ?: return "UNKNOWN"
                 val sigs = if (signingInfo.hasMultipleSigners()) {
                     signingInfo.apkContentsSigners
@@ -509,8 +529,6 @@ object SecurityAuditor {
                 }
                 sigs.firstOrNull()?.toByteArray() ?: return "UNKNOWN"
             } else {
-                @Suppress("DEPRECATION")
-                val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
                 @Suppress("DEPRECATION")
                 info.signatures?.firstOrNull()?.toByteArray() ?: return "UNKNOWN"
             }
