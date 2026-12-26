@@ -13,6 +13,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.mastiwul.secaudit.model.ApkAuditResult
 import com.mastiwul.secaudit.model.AuditFinding
+import com.mastiwul.secaudit.model.AuditHistoryItem
 import com.mastiwul.secaudit.model.InstalledAppItem
 import com.mastiwul.secaudit.model.OnlineAuditResult
 import com.mastiwul.secaudit.model.Severity
@@ -20,13 +21,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
@@ -71,6 +76,59 @@ object SecurityAuditor {
         editor.apply()
     }
 
+    // ==================== AUDIT HISTORY (ENCRYPTED) ====================
+
+    fun saveHistoryItem(context: Context, item: AuditHistoryItem) {
+        val current = getAuditHistory(context).toMutableList()
+        current.add(0, item)
+        val trimmed = current.take(15)
+        val array = JSONArray()
+        trimmed.forEach {
+            val obj = JSONObject().apply {
+                put("id", it.id)
+                put("type", it.type)
+                put("targetName", it.targetName)
+                put("subtitle", it.subtitle)
+                put("score", it.score)
+                put("timestamp", it.timestamp)
+                put("summary", it.summary)
+            }
+            array.put(obj)
+        }
+        getSecurePrefs(context).edit().putString("audit_history_json", array.toString()).apply()
+    }
+
+    fun getAuditHistory(context: Context): List<AuditHistoryItem> {
+        val raw = getSecurePrefs(context).getString("audit_history_json", null) ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            val list = mutableListOf<AuditHistoryItem>()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                list.add(
+                    AuditHistoryItem(
+                        id = obj.optString("id"),
+                        type = obj.optString("type"),
+                        targetName = obj.optString("targetName"),
+                        subtitle = obj.optString("subtitle"),
+                        score = obj.optInt("score"),
+                        timestamp = obj.optString("timestamp"),
+                        summary = obj.optString("summary")
+                    )
+                )
+            }
+            list
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun clearAuditHistory(context: Context) {
+        getSecurePrefs(context).edit().remove("audit_history_json").apply()
+    }
+
+    // ==================== SELF INTEGRITY ====================
+
     fun checkSelfIntegrity(context: Context): List<AuditFinding> {
         val list = mutableListOf<AuditFinding>()
         val isDebugging = Debug.isDebuggerConnected() || Debug.waitingForDebugger()
@@ -105,9 +163,8 @@ object SecurityAuditor {
         return list
     }
 
-    /**
-     * Mengambil daftar semua aplikasi (User & Sistem) untuk difilter di UI.
-     */
+    // ==================== OFFLINE APK AUDIT & SECRET SCANNER ====================
+
     suspend fun getAllInstalledApps(context: Context): List<InstalledAppItem> =
         withContext(Dispatchers.IO) {
             val pm = context.packageManager
@@ -130,9 +187,6 @@ object SecurityAuditor {
             }.sortedBy { it.appName.lowercase() }
         }
 
-    /**
-     * Audit APK yang sudah terpasang di HP.
-     */
     suspend fun auditPackage(context: Context, packageName: String): ApkAuditResult =
         withContext(Dispatchers.IO) {
             val pm = context.packageManager
@@ -149,12 +203,31 @@ object SecurityAuditor {
                 pm.getPackageInfo(packageName, flags or PackageManager.GET_SIGNATURES)
             }
 
-            evaluatePackageInfo(pm, pkgInfo, pkgInfo.applicationInfo?.loadLabel(pm)?.toString() ?: packageName, getSignatureSha256(context, packageName))
+            val apkPath = pkgInfo.applicationInfo?.sourceDir
+            val apkFile = apkPath?.let { File(it) }?.takeIf { it.exists() && it.canRead() }
+            val result = evaluatePackageInfo(
+                pm = pm,
+                pkgInfo = pkgInfo,
+                appName = pkgInfo.applicationInfo?.loadLabel(pm)?.toString() ?: packageName,
+                sha256 = getSignatureSha256(context, packageName),
+                apkFileForSecretScan = apkFile
+            )
+
+            saveHistoryItem(
+                context,
+                AuditHistoryItem(
+                    id = UUID.randomUUID().toString(),
+                    type = "OFFLINE",
+                    targetName = result.appName,
+                    subtitle = "${result.packageName} • v${result.versionName}",
+                    score = result.score,
+                    timestamp = nowTimestamp(),
+                    summary = formatApkReport(result)
+                )
+            )
+            result
         }
 
-    /**
-     * Audit langsung dari file .apk, .xapk, atau .apks di penyimpanan HP.
-     */
     suspend fun auditArchiveUri(context: Context, uri: Uri): ApkAuditResult =
         withContext(Dispatchers.IO) {
             val tempDir = File(context.cacheDir, "audit_tmp").apply { mkdirs() }
@@ -198,18 +271,130 @@ object SecurityAuditor {
 
                 val sha256 = extractSignatureSha256FromPackageInfo(pkgInfo)
                 val label = pkgInfo.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: fileName
-                val result = evaluatePackageInfo(pm, pkgInfo, label, sha256)
+                val baseResult = evaluatePackageInfo(
+                    pm = pm,
+                    pkgInfo = pkgInfo,
+                    appName = label,
+                    sha256 = sha256,
+                    apkFileForSecretScan = targetApk
+                )
 
                 val extraFinding = AuditFinding(
                     "Sumber File",
                     "$fileName (${if (targetApk != copiedFile) "Diekstrak dari bundel" else "APK Tunggal"})",
                     Severity.SAFE
                 )
-                result.copy(findings = listOf(extraFinding) + result.findings)
+                val finalResult = baseResult.copy(findings = listOf(extraFinding) + baseResult.findings)
+
+                saveHistoryItem(
+                    context,
+                    AuditHistoryItem(
+                        id = UUID.randomUUID().toString(),
+                        type = "OFFLINE",
+                        targetName = finalResult.appName,
+                        subtitle = "$fileName • v${finalResult.versionName}",
+                        score = finalResult.score,
+                        timestamp = nowTimestamp(),
+                        summary = formatApkReport(finalResult)
+                    )
+                )
+                finalResult
             } finally {
                 tempDir.deleteRecursively()
             }
         }
+
+    /**
+     * Memindai file DEX & resource APK untuk mendeteksi potensi API Key / Token / HTTP Cleartext URL hardcoded.
+     */
+    private fun scanApkForSecrets(apkFile: File): Pair<Int, AuditFinding> {
+        val secretPatterns = listOf(
+            "Google API Key" to Regex("""AIza[0-9A-Za-z\-_]{35}"""),
+            "Telegram Bot Token" to Regex("""\b[0-9]{8,10}:[a-zA-Z0-9_-]{35}\b"""),
+            "AWS Access Key" to Regex("""AKIA[0-9A-Z]{16}"""),
+            "GitHub Token" to Regex("""gh[pousr]_[A-Za-z0-9_]{36,}"""),
+            "Private Key Header" to Regex("""-----BEGIN (RSA |EC |)PRIVATE KEY-----""")
+        )
+        val httpUrlRegex = Regex("""http://[a-zA-Z0-9.\-_:/?#\[\]@!$&'()*+,;=%]+""")
+        val ignoredDomains = listOf(
+            "schemas.android.com",
+            "www.w3.org",
+            "xmlpull.org",
+            "ns.adobe.com",
+            "apache.org",
+            "example.com",
+            "localhost",
+            "127.0.0.1",
+            "10.0.2.2"
+        )
+
+        val foundSecrets = mutableSetOf<String>()
+        val foundHttpUrls = mutableSetOf<String>()
+
+        try {
+            ZipInputStream(apkFile.inputStream()).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val name = entry.name.lowercase(Locale.ROOT)
+                    val isScannable = !entry.isDirectory &&
+                        (name.endsWith(".dex") || name.endsWith(".json") || name.endsWith(".properties") || name.endsWith(".xml") || name.endsWith(".js"))
+
+                    // Batasi ukuran entri per file max 18 MB agar hemat RAM
+                    if (isScannable && entry.size in 1..18_000_000L) {
+                        val bytes = zis.readBytes()
+                        val text = String(bytes, StandardCharsets.ISO_8859_1)
+
+                        secretPatterns.forEach { (label, regex) ->
+                            val match = regex.find(text)
+                            if (match != null) {
+                                val masked = match.value.take(8) + "****"
+                                foundSecrets.add("$label ($masked)")
+                            }
+                        }
+
+                        if (foundHttpUrls.size < 6) {
+                            httpUrlRegex.findAll(text).forEach { match ->
+                                val url = match.value
+                                if (ignoredDomains.none { url.contains(it, ignoreCase = true) } && url.length in 12..90) {
+                                    foundHttpUrls.add(url)
+                                }
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        } catch (_: Exception) {
+            return 0 to AuditFinding(
+                "Static Secret Scan",
+                "Pemindaian string DEX dilewati (file dilindungi/terbatas).",
+                Severity.SAFE
+            )
+        }
+
+        return when {
+            foundSecrets.isNotEmpty() -> {
+                val detail = "Potensi kredensial hardcoded terdeteksi: ${foundSecrets.joinToString(", ")}" +
+                    if (foundHttpUrls.isNotEmpty()) " | HTTP URL: ${foundHttpUrls.take(2).joinToString(", ")}" else ""
+                25 to AuditFinding("Hardcoded Secret Terdeteksi!", detail, Severity.CRITICAL)
+            }
+            foundHttpUrls.isNotEmpty() -> {
+                10 to AuditFinding(
+                    "Cleartext HTTP URL (${foundHttpUrls.size})",
+                    "Ditemukan URL http:// non-HTTPS: ${foundHttpUrls.take(3).joinToString(", ")}",
+                    Severity.WARNING
+                )
+            }
+            else -> {
+                0 to AuditFinding(
+                    "Static Secret Scan Bersih",
+                    "Tidak ditemukan pola API Key, Token Bot, maupun URL HTTP hardcoded.",
+                    Severity.SAFE
+                )
+            }
+        }
+    }
 
     private fun extractBaseApkFromBundle(bundleFile: File, outDir: File): File? {
         var firstApk: File? = null
@@ -246,7 +431,8 @@ object SecurityAuditor {
         pm: PackageManager,
         pkgInfo: PackageInfo,
         appName: String,
-        sha256: String
+        sha256: String,
+        apkFileForSecretScan: File?
     ): ApkAuditResult {
         val versionName = pkgInfo.versionName ?: "-"
         val appFlags = pkgInfo.applicationInfo?.flags ?: 0
@@ -257,7 +443,7 @@ object SecurityAuditor {
         // 1. Cek android:debuggable
         val isDebuggable = (appFlags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (isDebuggable) {
-            score -= 30
+            score -= 25
             findings.add(
                 AuditFinding(
                     "android:debuggable = true",
@@ -284,13 +470,20 @@ object SecurityAuditor {
             findings.add(AuditFinding("android:allowBackup = false", "Aman. Backup data otomatis dinonaktifkan.", Severity.SAFE))
         }
 
-        // 3. Cek exported components
+        // 3. Static Secret & Cleartext HTTP Scanner
+        if (apkFileForSecretScan != null) {
+            val (deduction, secretFinding) = scanApkForSecrets(apkFileForSecretScan)
+            score -= deduction
+            findings.add(secretFinding)
+        }
+
+        // 4. Cek exported components
         val exportedActivities = pkgInfo.activities?.count { it.exported } ?: 0
         val exportedServices = pkgInfo.services?.count { it.exported } ?: 0
         val exportedReceivers = pkgInfo.receivers?.count { it.exported } ?: 0
         val totalExported = exportedActivities + exportedServices + exportedReceivers
         if (totalExported > 4) {
-            score -= 15
+            score -= 10
             findings.add(
                 AuditFinding(
                     "Komponen Exported ($totalExported)",
@@ -308,7 +501,7 @@ object SecurityAuditor {
             )
         }
 
-        // 4. Cek Permission Sensitif
+        // 5. Cek Permission Sensitif
         val requested = pkgInfo.requestedPermissions?.toList() ?: emptyList()
         val sensitiveList = listOf(
             "READ_SMS",
@@ -326,7 +519,7 @@ object SecurityAuditor {
         }.map { it.substringAfterLast('.') }.distinct()
 
         if (matchedSensitive.size >= 4) {
-            score -= 15
+            score -= 10
             findings.add(AuditFinding("Izin Sensitif (${matchedSensitive.size})", matchedSensitive.joinToString(", "), Severity.WARNING))
         } else if (matchedSensitive.isNotEmpty()) {
             findings.add(AuditFinding("Izin Sensitif (${matchedSensitive.size})", matchedSensitive.joinToString(", "), Severity.WARNING))
@@ -334,7 +527,7 @@ object SecurityAuditor {
             findings.add(AuditFinding("Izin Sensitif (0)", "Tidak meminta izin berbahaya utama.", Severity.SAFE))
         }
 
-        // 5. SHA-256 Signature
+        // 6. SHA-256 Signature
         findings.add(AuditFinding("Sertifikat Signing (SHA-256)", sha256, Severity.SAFE))
 
         return ApkAuditResult(
@@ -347,7 +540,13 @@ object SecurityAuditor {
         )
     }
 
-    suspend fun auditEndpoint(rawUrl: String): OnlineAuditResult = withContext(Dispatchers.IO) {
+    // ==================== ONLINE AUDIT & RESILIENCE TEST ====================
+
+    suspend fun auditEndpoint(
+        context: Context,
+        rawUrl: String,
+        runResilienceTest: Boolean = false
+    ): OnlineAuditResult = withContext(Dispatchers.IO) {
         val normalizedUrl = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
             rawUrl.trim()
         } else {
@@ -442,7 +641,14 @@ object SecurityAuditor {
                     findings.add(AuditFinding("X-Frame-Options: $xfo", "Perlindungan clickjacking aktif.", Severity.SAFE))
                 }
 
-                OnlineAuditResult(
+                // Uji Input Validation & Rate-Limit ringan (terkontrol 4 probe)
+                if (runResilienceTest) {
+                    val (deduction, resilienceFinding) = runEndpointResilienceProbes(normalizedUrl)
+                    score -= deduction
+                    findings.add(resilienceFinding)
+                }
+
+                val finalResult = OnlineAuditResult(
                     targetUrl = normalizedUrl,
                     httpCode = response.code,
                     protocol = response.protocol.toString(),
@@ -453,6 +659,20 @@ object SecurityAuditor {
                     score = score.coerceIn(0, 100),
                     findings = findings
                 )
+
+                saveHistoryItem(
+                    context,
+                    AuditHistoryItem(
+                        id = UUID.randomUUID().toString(),
+                        type = "ONLINE",
+                        targetName = normalizedUrl,
+                        subtitle = "HTTP ${response.code} • $tlsVer",
+                        score = finalResult.score,
+                        timestamp = nowTimestamp(),
+                        summary = formatOnlineReport(finalResult)
+                    )
+                )
+                finalResult
             }
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - startTime
@@ -470,8 +690,56 @@ object SecurityAuditor {
         }
     }
 
+    /**
+     * Mengirim 4 probe ringan untuk menguji penanganan input aneh & respons beruntun pada endpoint sendiri.
+     */
+    private fun runEndpointResilienceProbes(baseUrl: String): Pair<Int, AuditFinding> {
+        val separator = if (baseUrl.contains("?")) "&" else "?"
+        val probes = listOf(
+            "${baseUrl}${separator}secaudit_probe=empty_",
+            "${baseUrl}${separator}secaudit_probe=%27%22%3C%3E%2500",
+            baseUrl,
+            baseUrl
+        )
+        val codes = mutableListOf<Int>()
+        for (probeUrl in probes) {
+            try {
+                val req = Request.Builder()
+                    .url(probeUrl)
+                    .get()
+                    .header("User-Agent", "SecAuditM3-Probe/${BuildConfig.VERSION_NAME}")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    codes.add(resp.code)
+                }
+            } catch (_: Exception) {
+                codes.add(-1)
+            }
+        }
+
+        val hasServerError = codes.any { it in 500..599 }
+        val hasRateLimit = codes.any { it == 429 }
+        return when {
+            hasServerError -> 20 to AuditFinding(
+                "Uji Validasi Input: Server Error (5xx)",
+                "Server mengembalikan error 500 saat menerima karakter uji (${codes.joinToString()}). Perketat validasi input!",
+                Severity.CRITICAL
+            )
+            hasRateLimit -> 0 to AuditFinding(
+                "Uji Ketahanan & Rate-Limit: Aktif (429)",
+                "Endpoint stabil dan memiliki pembatasan request (${codes.joinToString()}).",
+                Severity.SAFE
+            )
+            else -> 0 to AuditFinding(
+                "Uji Validasi Input: Stabil",
+                "Tidak ada crash 500 pada uji karakter khusus (${codes.joinToString()}). Catatan: Rate-limit 429 belum terpicu pada 4 request.",
+                Severity.SAFE
+            )
+        }
+    }
+
     fun formatApkReport(result: ApkAuditResult): String {
-        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+        val timestamp = nowTimestamp()
         return buildString {
             appendLine("=== LAPORAN AUDIT APK (SecAuditM3) ===")
             appendLine("Waktu   : $timestamp")
@@ -487,7 +755,7 @@ object SecurityAuditor {
     }
 
     fun formatOnlineReport(result: OnlineAuditResult): String {
-        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+        val timestamp = nowTimestamp()
         return buildString {
             appendLine("=== LAPORAN AUDIT ENDPOINT (SecAuditM3) ===")
             appendLine("Waktu   : $timestamp")
@@ -501,6 +769,10 @@ object SecurityAuditor {
                 appendLine("  -> ${it.detail}")
             }
         }
+    }
+
+    private fun nowTimestamp(): String {
+        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
     }
 
     private fun getSignatureSha256(context: Context, packageName: String): String {
