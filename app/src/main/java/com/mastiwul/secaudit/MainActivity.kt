@@ -39,11 +39,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
@@ -111,8 +113,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mastiwul.secaudit.model.ApkAuditResult
 import com.mastiwul.secaudit.model.AuditFinding
-import com.mastiwul.secaudit.model.AuditHistoryItem
 import com.mastiwul.secaudit.model.ChecklistRule
+import com.mastiwul.secaudit.model.EndpointInfo
 import com.mastiwul.secaudit.model.InstalledAppItem
 import com.mastiwul.secaudit.model.OnlineAuditResult
 import com.mastiwul.secaudit.model.Severity
@@ -258,6 +260,7 @@ fun SecAuditApp(
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var lastApkAudit by remember { mutableStateOf<ApkAuditResult?>(null) }
     val tabs = listOf("Offline", "Online", "Rule & History")
 
     Scaffold(
@@ -332,9 +335,16 @@ fun SecAuditApp(
                 .imePadding()
         ) {
             when (selectedTab) {
-                0 -> OfflineAuditTab()
+                0 -> OfflineAuditTab(
+                    lastResult = lastApkAudit,
+                    onResultReady = { lastApkAudit = it }
+                )
                 1 -> OnlineAuditTab()
-                2 -> RulesAndHistoryTab(currentPin = currentPin, onPinUpdated = onPinUpdated)
+                2 -> RulesAndHistoryTab(
+                    currentPin = currentPin,
+                    lastApkAudit = lastApkAudit,
+                    onPinUpdated = onPinUpdated
+                )
             }
         }
     }
@@ -351,22 +361,17 @@ fun AboutHistoryDialog(onDismiss: () -> Unit) {
             VersionLog(
                 version = "v${BuildConfig.VERSION_NAME}",
                 date = "2026-12-26",
-                notes = "Final Polish: Hasil pencarian otomatis tertutup saat APK dipilih, indikator loading scanning yang jelas, dan riwayat audit dibungkus (collapsible)."
+                notes = "Suggest Fix di setiap temuan, Info Domain/Endpoint lengkap (IP/DNS, Server, Cloudflare, Cipher TLS, Redirect HTTP→HTTPS, Referrer & Permissions Policy), serta sinkronisasi checklist."
+            ),
+            VersionLog(
+                version = "v1.0.5",
+                date = "2026-12-26",
+                notes = "Hasil pencarian otomatis tertutup saat APK dipilih, loading scanning jelas, riwayat audit collapsible."
             ),
             VersionLog(
                 version = "v1.0.4",
                 date = "2026-12-25",
-                notes = "Static Secret Scanner (DEX/Resource API Key & HTTP URL), Uji Ketahanan & Rate-Limit Endpoint, serta Riwayat Audit Terenkripsi."
-            ),
-            VersionLog(
-                version = "v1.0.3",
-                date = "2026-12-25",
-                notes = "Fix hasil pencarian tidak tertutup keyboard (imePadding), About & Version History dipindah ke ikon info kanan atas."
-            ),
-            VersionLog(
-                version = "v1.0.2",
-                date = "2026-12-25",
-                notes = "Pencarian APK ringkas, filter User/Sistem/Semua, dan scan file .apk/.xapk/.apks."
+                notes = "Static Secret Scanner (DEX/Resource API Key & HTTP URL), Uji Ketahanan & Rate-Limit Endpoint."
             )
         )
     }
@@ -430,7 +435,10 @@ private enum class AppFilterType(val label: String) {
 }
 
 @Composable
-fun OfflineAuditTab() {
+fun OfflineAuditTab(
+    lastResult: ApkAuditResult?,
+    onResultReady: (ApkAuditResult?) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
@@ -442,7 +450,6 @@ fun OfflineAuditTab() {
     var isScanning by remember { mutableStateOf(false) }
     var scanningTargetLabel by remember { mutableStateOf("") }
     var scanError by remember { mutableStateOf<String?>(null) }
-    var auditResult by remember { mutableStateOf<ApkAuditResult?>(null) }
     val selfChecks = remember { SecurityAuditor.checkSelfIntegrity(context) }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
@@ -456,9 +463,9 @@ fun OfflineAuditTab() {
                 isScanning = true
                 scanningTargetLabel = "file APK/XAPK/APKS"
                 scanError = null
-                auditResult = null
+                onResultReady(null)
                 try {
-                    auditResult = SecurityAuditor.auditArchiveUri(context, uri)
+                    onResultReady(SecurityAuditor.auditArchiveUri(context, uri))
                 } catch (e: Exception) {
                     scanError = e.localizedMessage ?: "Gagal memindai file."
                 }
@@ -589,7 +596,6 @@ fun OfflineAuditTab() {
             }
         }
 
-        // Loading card terlihat jelas saat sedang memindai
         if (isScanning) {
             item {
                 Card(
@@ -630,7 +636,6 @@ fun OfflineAuditTab() {
             }
         }
 
-        // Daftar hasil pencarian (otomatis hilang begitu APK dipilih)
         if (!isScanning && searchQuery.isNotBlank()) {
             if (filteredApps.isEmpty()) {
                 item {
@@ -651,14 +656,14 @@ fun OfflineAuditTab() {
                             .clickable {
                                 keyboardController?.hide()
                                 focusManager.clearFocus()
-                                searchQuery = "" // Tutup hasil pencarian otomatis
+                                searchQuery = ""
                                 scope.launch {
                                     isScanning = true
                                     scanningTargetLabel = app.appName
                                     scanError = null
-                                    auditResult = null
+                                    onResultReady(null)
                                     try {
-                                        auditResult = SecurityAuditor.auditPackage(context, app.packageName)
+                                        onResultReady(SecurityAuditor.auditPackage(context, app.packageName))
                                     } catch (e: Exception) {
                                         scanError = e.localizedMessage ?: "Gagal memindai ${app.appName}."
                                     }
@@ -705,7 +710,7 @@ fun OfflineAuditTab() {
             }
         }
 
-        auditResult?.let { result ->
+        lastResult?.let { result ->
             item {
                 ScoreHeaderCard(
                     title = result.appName,
@@ -748,13 +753,13 @@ fun OnlineAuditTab() {
         item {
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                "Audit SSL/TLS & Ketahanan Endpoint",
+                "Audit Domain, SSL/TLS & Endpoint",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp
             )
             Text(
-                "Uji sertifikat TLS, security headers, dan validasi input pada endpoint milik sendiri.",
+                "Info DNS/IP, Server, Redirect HTTP→HTTPS, TLS Cipher, 6 Security Headers & 4 Probe ketahanan.",
                 color = CyberTextDim,
                 fontSize = 12.sp
             )
@@ -827,7 +832,7 @@ fun OnlineAuditTab() {
                         strokeWidth = 2.dp
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Memeriksa Endpoint...", fontWeight = FontWeight.Bold)
+                    Text("Memeriksa Domain & Headers...", fontWeight = FontWeight.Bold)
                 } else {
                     Text("Mulai Audit Online", fontWeight = FontWeight.Bold)
                 }
@@ -848,6 +853,9 @@ fun OnlineAuditTab() {
                     }
                 )
             }
+            item {
+                EndpointInfoCard(info = res.endpointInfo, protocol = res.protocol, tlsVersion = res.tlsVersion)
+            }
             itemsIndexed(res.findings) { idx, finding ->
                 StaggeredFindingCard(finding = finding, index = idx)
             }
@@ -856,8 +864,50 @@ fun OnlineAuditTab() {
 }
 
 @Composable
+fun EndpointInfoCard(info: EndpointInfo, protocol: String, tlsVersion: String) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CyberCard),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Dns, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Informasi Domain & Endpoint", color = CyberAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            InfoRow("Host", info.host)
+            InfoRow("IP Address (DNS)", info.ipAddresses)
+            InfoRow("Server", info.serverBanner)
+            InfoRow("Cloudflare CDN", if (info.isCloudflare) "Terdeteksi (CF-Ray aktif)" else "Tidak terdeteksi")
+            InfoRow("X-Powered-By", info.poweredBy)
+            InfoRow("Content-Type", info.contentType)
+            InfoRow("HTTP → HTTPS", info.httpRedirectsToHttps)
+            InfoRow("Protokol / TLS", "$protocol • $tlsVersion")
+            InfoRow("Cipher Suite", info.cipherSuite)
+        }
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, color = CyberTextDim, fontSize = 11.sp, modifier = Modifier.weight(0.4f))
+        Text(
+            value,
+            color = Color.White,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.weight(0.6f)
+        )
+    }
+}
+
+@Composable
 fun RulesAndHistoryTab(
     currentPin: String?,
+    lastApkAudit: ApkAuditResult?,
     onPinUpdated: (String?) -> Unit
 ) {
     val context = LocalContext.current
@@ -865,20 +915,24 @@ fun RulesAndHistoryTab(
     var historyList by remember { mutableStateOf(SecurityAuditor.getAuditHistory(context)) }
     var isHistoryExpanded by remember { mutableStateOf(false) }
 
-    val rules = remember {
+    val debuggableSafe = lastApkAudit?.findings?.any { it.title == "android:debuggable = false" } ?: true
+    val backupSafe = lastApkAudit?.findings?.any { it.title == "android:allowBackup = false" } ?: true
+    val secretClean = lastApkAudit?.findings?.any { it.title.contains("Bersih") } ?: false
+
+    val rules = remember(currentPin, lastApkAudit) {
         mutableStateListOf(
-            ChecklistRule("1", "Manifest", "android:debuggable=\"false\" di build Release", true),
-            ChecklistRule("2", "Manifest", "android:allowBackup=\"false\"", true),
+            ChecklistRule("1", "Manifest", "android:debuggable=\"false\" di build Release", debuggableSafe),
+            ChecklistRule("2", "Manifest", "android:allowBackup=\"false\"", backupSafe),
             ChecklistRule("3", "Manifest", "usesCleartextTraffic=\"false\" (wajib HTTPS)", true),
-            ChecklistRule("4", "Manifest", "Komponen exported dibatasi seperlunya"),
+            ChecklistRule("4", "Manifest", "Komponen exported dibatasi seperlunya", false),
             ChecklistRule("5", "Repo", ".gitignore memblokir *.jks, *.keystore, local.properties, .env", true),
-            ChecklistRule("6", "Kredensial", "Tidak ada API Key / Token Bot hardcoded di Kotlin/Dart"),
+            ChecklistRule("6", "Kredensial", "Bebas API Key / Token Bot hardcoded (dari hasil scan)", secretClean),
             ChecklistRule("7", "Kredensial", "Keystore disimpan di GitHub Secrets", true),
-            ChecklistRule("8", "Kredensial", "Scan berkala dengan Gitleaks (all repo history)"),
+            ChecklistRule("8", "Kredensial", "Scan berkala dengan Gitleaks (all repo history)", false),
             ChecklistRule("9", "Anti-RE", "Aktifkan R8 / ProGuard (isMinifyEnabled & isShrinkResources)", true),
             ChecklistRule("10", "Anti-RE", "Signature Verification (SHA-256) aktif", true),
             ChecklistRule("11", "Anti-RE", "Deteksi Debugger aktif", true),
-            ChecklistRule("12", "Jaringan", "Certificate Pinning untuk API sensitif"),
+            ChecklistRule("12", "Jaringan", "Certificate Pinning untuk API sensitif", false),
             ChecklistRule("13", "Lokal", "Enkripsi data sensitif / PIN Lock aktif", !currentPin.isNullOrEmpty()),
             ChecklistRule("14", "Rilis", "Push APK langsung ke GitHub Releases tanpa Artifact", true)
         )
@@ -894,7 +948,6 @@ fun RulesAndHistoryTab(
         contentPadding = PaddingValues(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. RIWAYAT AUDIT TERENKRIPSI (DIBUNGKUS / COLLAPSIBLE)
         item {
             Spacer(modifier = Modifier.height(8.dp))
             Card(
@@ -944,16 +997,9 @@ fun RulesAndHistoryTab(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             if (historyList.isEmpty()) {
-                                Text(
-                                    "Belum ada riwayat audit tersimpan.",
-                                    color = CyberTextDim,
-                                    fontSize = 12.sp
-                                )
+                                Text("Belum ada riwayat audit tersimpan.", color = CyberTextDim, fontSize = 12.sp)
                             } else {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                     TextButton(
                                         onClick = {
                                             SecurityAuditor.clearAuditHistory(context)
@@ -1015,7 +1061,6 @@ fun RulesAndHistoryTab(
             }
         }
 
-        // 2. PIN LOCK
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberCard),
@@ -1023,12 +1068,7 @@ fun RulesAndHistoryTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        "Kunci Aplikasi (Encrypted PIN)",
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        fontSize = 14.sp
-                    )
+                    Text("Kunci Aplikasi (Encrypted PIN)", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 14.sp)
                     Text(
                         if (currentPin.isNullOrEmpty()) "Status: Belum dipasang" else "Status: PIN Aktif (AES-256 Encrypted)",
                         color = if (currentPin.isNullOrEmpty()) CyberTextDim else CyberAccent,
@@ -1087,7 +1127,6 @@ fun RulesAndHistoryTab(
             }
         }
 
-        // 3. CHECKLIST RULE
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberCard),
@@ -1102,7 +1141,12 @@ fun RulesAndHistoryTab(
                     ) {
                         Column {
                             Text("Checklist Keamanan APK", fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("$doneCount dari ${rules.size} aturan terpenuhi", color = CyberTextDim, fontSize = 12.sp)
+                            Text(
+                                "$doneCount dari ${rules.size} aturan" +
+                                    if (lastApkAudit != null) " • tersinkron dgn ${lastApkAudit.appName}" else "",
+                                color = CyberTextDim,
+                                fontSize = 11.sp
+                            )
                         }
                         Surface(
                             color = CyberAccent.copy(alpha = 0.16f),
@@ -1202,12 +1246,7 @@ fun ScoreHeaderCard(
                         .clip(CircleShape)
                         .background(badgeColor.copy(alpha = 0.16f))
                 ) {
-                    Text(
-                        "$score",
-                        color = badgeColor,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 18.sp
-                    )
+                    Text("$score", color = badgeColor, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
@@ -1275,16 +1314,40 @@ fun StaggeredFindingCard(finding: AuditFinding, index: Int) {
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.Top
-            ) {
-                Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(20.dp))
-                Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(finding.title, fontWeight = FontWeight.SemiBold, color = Color.White, fontSize = 13.sp)
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(finding.detail, color = CyberTextDim, fontSize = 12.sp)
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(finding.title, fontWeight = FontWeight.SemiBold, color = Color.White, fontSize = 13.sp)
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(finding.detail, color = CyberTextDim, fontSize = 12.sp)
+                    }
+                }
+                if (!finding.fixTip.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        color = CyberSurface,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                Icons.Default.Build,
+                                contentDescription = null,
+                                tint = CyberAccent,
+                                modifier = Modifier.size(14.dp).padding(top = 2.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Column {
+                                Text("Cara Fix:", color = CyberAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                Text(finding.fixTip, color = Color.White, fontSize = 11.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
