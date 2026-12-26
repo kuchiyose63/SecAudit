@@ -12,7 +12,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,6 +44,8 @@ import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
@@ -345,8 +350,13 @@ fun AboutHistoryDialog(onDismiss: () -> Unit) {
         listOf(
             VersionLog(
                 version = "v${BuildConfig.VERSION_NAME}",
+                date = "2026-12-26",
+                notes = "Final Polish: Hasil pencarian otomatis tertutup saat APK dipilih, indikator loading scanning yang jelas, dan riwayat audit dibungkus (collapsible)."
+            ),
+            VersionLog(
+                version = "v1.0.4",
                 date = "2026-12-25",
-                notes = "Tahap 4: Static Secret Scanner (DEX/Resource API Key & HTTP URL), Uji Ketahanan & Rate-Limit Endpoint, serta Riwayat Audit Terenkripsi."
+                notes = "Static Secret Scanner (DEX/Resource API Key & HTTP URL), Uji Ketahanan & Rate-Limit Endpoint, serta Riwayat Audit Terenkripsi."
             ),
             VersionLog(
                 version = "v1.0.3",
@@ -356,7 +366,7 @@ fun AboutHistoryDialog(onDismiss: () -> Unit) {
             VersionLog(
                 version = "v1.0.2",
                 date = "2026-12-25",
-                notes = "Pencarian APK ringkas (tidak dijembreng), filter User/Sistem/Semua, dan scan file .apk/.xapk/.apks."
+                notes = "Pencarian APK ringkas, filter User/Sistem/Semua, dan scan file .apk/.xapk/.apks."
             )
         )
     }
@@ -430,6 +440,7 @@ fun OfflineAuditTab() {
     var filterType by remember { mutableStateOf(AppFilterType.USER) }
     var allApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
     var isScanning by remember { mutableStateOf(false) }
+    var scanningTargetLabel by remember { mutableStateOf("") }
     var scanError by remember { mutableStateOf<String?>(null) }
     var auditResult by remember { mutableStateOf<ApkAuditResult?>(null) }
     val selfChecks = remember { SecurityAuditor.checkSelfIntegrity(context) }
@@ -440,14 +451,16 @@ fun OfflineAuditTab() {
         if (uri != null) {
             keyboardController?.hide()
             focusManager.clearFocus()
+            searchQuery = ""
             scope.launch {
                 isScanning = true
+                scanningTargetLabel = "file APK/XAPK/APKS"
                 scanError = null
+                auditResult = null
                 try {
                     auditResult = SecurityAuditor.auditArchiveUri(context, uri)
                 } catch (e: Exception) {
                     scanError = e.localizedMessage ?: "Gagal memindai file."
-                    auditResult = null
                 }
                 isScanning = false
             }
@@ -510,9 +523,8 @@ fun OfflineAuditTab() {
                     fontSize = 15.sp
                 )
                 OutlinedButton(
-                    onClick = {
-                        filePickerLauncher.launch(arrayOf("*/*"))
-                    },
+                    onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    enabled = !isScanning,
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Icon(Icons.Default.FolderOpen, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(16.dp))
@@ -530,6 +542,7 @@ fun OfflineAuditTab() {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
+                enabled = !isScanning,
                 placeholder = { Text("Ketik nama / package APK untuk mencari...", color = CyberTextDim, fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = CyberAccent) },
                 trailingIcon = {
@@ -576,7 +589,49 @@ fun OfflineAuditTab() {
             }
         }
 
-        if (searchQuery.isNotBlank()) {
+        // Loading card terlihat jelas saat sedang memindai
+        if (isScanning) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CyberSurface),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                color = CyberAccent,
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    "Sedang Memindai $scanningTargetLabel...",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    "Menganalisis manifest, signature & DEX secrets",
+                                    color = CyberTextDim,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            color = CyberAccent,
+                            trackColor = Color(0xFF28374E),
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                        )
+                    }
+                }
+            }
+        }
+
+        // Daftar hasil pencarian (otomatis hilang begitu APK dipilih)
+        if (!isScanning && searchQuery.isNotBlank()) {
             if (filteredApps.isEmpty()) {
                 item {
                     Text(
@@ -596,10 +651,17 @@ fun OfflineAuditTab() {
                             .clickable {
                                 keyboardController?.hide()
                                 focusManager.clearFocus()
+                                searchQuery = "" // Tutup hasil pencarian otomatis
                                 scope.launch {
                                     isScanning = true
+                                    scanningTargetLabel = app.appName
                                     scanError = null
-                                    auditResult = SecurityAuditor.auditPackage(context, app.packageName)
+                                    auditResult = null
+                                    try {
+                                        auditResult = SecurityAuditor.auditPackage(context, app.packageName)
+                                    } catch (e: Exception) {
+                                        scanError = e.localizedMessage ?: "Gagal memindai ${app.appName}."
+                                    }
                                     isScanning = false
                                 }
                             }
@@ -629,29 +691,6 @@ fun OfflineAuditTab() {
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
-                    }
-                }
-            }
-        }
-
-        if (isScanning) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CyberCard),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(
-                            color = CyberAccent,
-                            modifier = Modifier.size(22.dp),
-                            strokeWidth = 2.5.dp
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text("Memindai manifest, signature & DEX secrets...", color = Color.White)
                     }
                 }
             }
@@ -787,6 +826,8 @@ fun OnlineAuditTab() {
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Memeriksa Endpoint...", fontWeight = FontWeight.Bold)
                 } else {
                     Text("Mulai Audit Online", fontWeight = FontWeight.Bold)
                 }
@@ -822,6 +863,7 @@ fun RulesAndHistoryTab(
     val context = LocalContext.current
     var pinInput by remember { mutableStateOf("") }
     var historyList by remember { mutableStateOf(SecurityAuditor.getAuditHistory(context)) }
+    var isHistoryExpanded by remember { mutableStateOf(false) }
 
     val rules = remember {
         mutableStateListOf(
@@ -852,87 +894,121 @@ fun RulesAndHistoryTab(
         contentPadding = PaddingValues(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. RIWAYAT AUDIT TERENKRIPSI
+        // 1. RIWAYAT AUDIT TERENKRIPSI (DIBUNGKUS / COLLAPSIBLE)
         item {
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CyberSurface),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.History, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Riwayat Audit (${historyList.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                }
-                if (historyList.isNotEmpty()) {
-                    TextButton(onClick = {
-                        SecurityAuditor.clearAuditHistory(context)
-                        historyList = emptyList()
-                        Toast.makeText(context, "Riwayat audit dihapus", Toast.LENGTH_SHORT).show()
-                    }) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = CyberDanger, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Bersihkan", color = CyberDanger, fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-
-        if (historyList.isEmpty()) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CyberCard),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        "Belum ada riwayat audit tersimpan. Hasil scan Offline/Online akan muncul otomatis di sini.",
-                        color = CyberTextDim,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
-            }
-        } else {
-            itemsIndexed(historyList) { _, item ->
-                val badgeColor = when {
-                    item.score >= 80 -> CyberAccent
-                    item.score >= 55 -> CyberWarn
-                    else -> CyberDanger
-                }
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = CyberCard),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            copyTextToClipboard(context, "Laporan ${item.targetName}", item.summary)
-                        }
-                ) {
+                Column(modifier = Modifier.padding(14.dp)) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { isHistoryExpanded = !isHistoryExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "[${item.type}] ${item.targetName}",
-                                color = Color.White,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.sp
-                            )
-                            Text("${item.subtitle} • ${item.timestamp}", color = CyberTextDim, fontSize = 11.sp)
-                            Text("Ketuk untuk salin laporan", color = CyberAccent, fontSize = 10.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.History, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    "Riwayat Audit (${historyList.size})",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    if (isHistoryExpanded) "Ketuk untuk menyembunyikan log" else "Ketuk untuk melihat log tersimpan",
+                                    color = CyberTextDim,
+                                    fontSize = 11.sp
+                                )
+                            }
                         }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(badgeColor.copy(alpha = 0.16f))
+                        Icon(
+                            imageVector = if (isHistoryExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = CyberAccent
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = isHistoryExpanded,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(top = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("${item.score}", color = badgeColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            if (historyList.isEmpty()) {
+                                Text(
+                                    "Belum ada riwayat audit tersimpan.",
+                                    color = CyberTextDim,
+                                    fontSize = 12.sp
+                                )
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(
+                                        onClick = {
+                                            SecurityAuditor.clearAuditHistory(context)
+                                            historyList = emptyList()
+                                            Toast.makeText(context, "Riwayat audit dihapus", Toast.LENGTH_SHORT).show()
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = CyberDanger, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Bersihkan Log", color = CyberDanger, fontSize = 12.sp)
+                                    }
+                                }
+                                historyList.forEach { item ->
+                                    val badgeColor = when {
+                                        item.score >= 80 -> CyberAccent
+                                        item.score >= 55 -> CyberWarn
+                                        else -> CyberDanger
+                                    }
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = CyberCard),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                copyTextToClipboard(context, "Laporan ${item.targetName}", item.summary)
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    "[${item.type}] ${item.targetName}",
+                                                    color = Color.White,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 12.sp
+                                                )
+                                                Text("${item.subtitle} • ${item.timestamp}", color = CyberTextDim, fontSize = 10.sp)
+                                                Text("Ketuk untuk salin laporan", color = CyberAccent, fontSize = 10.sp)
+                                            }
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .clip(CircleShape)
+                                                    .background(badgeColor.copy(alpha = 0.16f))
+                                            ) {
+                                                Text("${item.score}", color = badgeColor, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -941,7 +1017,6 @@ fun RulesAndHistoryTab(
 
         // 2. PIN LOCK
         item {
-            Spacer(modifier = Modifier.height(6.dp))
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberCard),
                 shape = RoundedCornerShape(14.dp),
