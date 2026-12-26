@@ -40,7 +40,9 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
@@ -72,6 +74,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -102,6 +106,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mastiwul.secaudit.model.ApkAuditResult
 import com.mastiwul.secaudit.model.AuditFinding
+import com.mastiwul.secaudit.model.AuditHistoryItem
 import com.mastiwul.secaudit.model.ChecklistRule
 import com.mastiwul.secaudit.model.InstalledAppItem
 import com.mastiwul.secaudit.model.OnlineAuditResult
@@ -248,7 +253,7 @@ fun SecAuditApp(
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var showAboutDialog by remember { mutableStateOf(false) }
-    val tabs = listOf("Offline", "Online", "Rule")
+    val tabs = listOf("Offline", "Online", "Rule & History")
 
     Scaffold(
         containerColor = CyberBg,
@@ -324,7 +329,7 @@ fun SecAuditApp(
             when (selectedTab) {
                 0 -> OfflineAuditTab()
                 1 -> OnlineAuditTab()
-                2 -> RulesTab(currentPin = currentPin, onPinUpdated = onPinUpdated)
+                2 -> RulesAndHistoryTab(currentPin = currentPin, onPinUpdated = onPinUpdated)
             }
         }
     }
@@ -341,17 +346,17 @@ fun AboutHistoryDialog(onDismiss: () -> Unit) {
             VersionLog(
                 version = "v${BuildConfig.VERSION_NAME}",
                 date = "2026-12-25",
+                notes = "Tahap 4: Static Secret Scanner (DEX/Resource API Key & HTTP URL), Uji Ketahanan & Rate-Limit Endpoint, serta Riwayat Audit Terenkripsi."
+            ),
+            VersionLog(
+                version = "v1.0.3",
+                date = "2026-12-25",
                 notes = "Fix hasil pencarian tidak tertutup keyboard (imePadding), About & Version History dipindah ke ikon info kanan atas."
             ),
             VersionLog(
                 version = "v1.0.2",
                 date = "2026-12-25",
                 notes = "Pencarian APK ringkas (tidak dijembreng), filter User/Sistem/Semua, dan scan file .apk/.xapk/.apks."
-            ),
-            VersionLog(
-                version = "v1.0.1",
-                date = "2026-12-25",
-                notes = "Inspeksi detail sertifikat X.509/TLS, Ekspor & Share Laporan Audit, serta PIN Lock terenkripsi."
             )
         )
     }
@@ -499,7 +504,7 @@ fun OfflineAuditTab() {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "Audit APK Offline",
+                    "Audit APK & Secret Scanner",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp
@@ -516,7 +521,7 @@ fun OfflineAuditTab() {
                 }
             }
             Text(
-                "Mendukung file .apk, .xapk, .apks atau cari aplikasi terpasang.",
+                "Mendukung .apk, .xapk, .apks & pemindaian hardcoded secret di dalam DEX.",
                 color = CyberTextDim,
                 fontSize = 11.sp
             )
@@ -646,7 +651,7 @@ fun OfflineAuditTab() {
                             strokeWidth = 2.5.dp
                         )
                         Spacer(modifier = Modifier.width(12.dp))
-                        Text("Menganalisis manifest & signature APK...", color = Color.White)
+                        Text("Memindai manifest, signature & DEX secrets...", color = Color.White)
                     }
                 }
             }
@@ -690,6 +695,7 @@ fun OnlineAuditTab() {
     val keyboardController = LocalSoftwareKeyboardController.current
 
     var urlInput by remember { mutableStateOf("https://cloudflare.com") }
+    var includeResilienceTest by remember { mutableStateOf(true) }
     var isChecking by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<OnlineAuditResult?>(null) }
 
@@ -703,13 +709,13 @@ fun OnlineAuditTab() {
         item {
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                "Audit SSL/TLS & Security Headers",
+                "Audit SSL/TLS & Ketahanan Endpoint",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp
             )
             Text(
-                "Uji sertifikat TLS & header keamanan endpoint milik sendiri (Cloudflare Workers, API, atau web).",
+                "Uji sertifikat TLS, security headers, dan validasi input pada endpoint milik sendiri.",
                 color = CyberTextDim,
                 fontSize = 12.sp
             )
@@ -735,6 +741,28 @@ fun OnlineAuditTab() {
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
+            Spacer(modifier = Modifier.height(8.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CyberCard),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Uji Input & Rate-Limit (4 Probe)", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Kirim karakter khusus & request beruntun ke target", color = CyberTextDim, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = includeResilienceTest,
+                        onCheckedChange = { includeResilienceTest = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color(0xFF042117), checkedTrackColor = CyberAccent)
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(10.dp))
             Button(
                 onClick = {
@@ -743,7 +771,7 @@ fun OnlineAuditTab() {
                         focusManager.clearFocus()
                         scope.launch {
                             isChecking = true
-                            result = SecurityAuditor.auditEndpoint(urlInput)
+                            result = SecurityAuditor.auditEndpoint(context, urlInput, includeResilienceTest)
                             isChecking = false
                         }
                     }
@@ -787,12 +815,13 @@ fun OnlineAuditTab() {
 }
 
 @Composable
-fun RulesTab(
+fun RulesAndHistoryTab(
     currentPin: String?,
     onPinUpdated: (String?) -> Unit
 ) {
     val context = LocalContext.current
     var pinInput by remember { mutableStateOf("") }
+    var historyList by remember { mutableStateOf(SecurityAuditor.getAuditHistory(context)) }
 
     val rules = remember {
         mutableStateListOf(
@@ -823,8 +852,96 @@ fun RulesTab(
         contentPadding = PaddingValues(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // 1. RIWAYAT AUDIT TERENKRIPSI
         item {
             Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.History, contentDescription = null, tint = CyberAccent, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Riwayat Audit (${historyList.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                if (historyList.isNotEmpty()) {
+                    TextButton(onClick = {
+                        SecurityAuditor.clearAuditHistory(context)
+                        historyList = emptyList()
+                        Toast.makeText(context, "Riwayat audit dihapus", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = CyberDanger, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Bersihkan", color = CyberDanger, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        if (historyList.isEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CyberCard),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "Belum ada riwayat audit tersimpan. Hasil scan Offline/Online akan muncul otomatis di sini.",
+                        color = CyberTextDim,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(historyList) { _, item ->
+                val badgeColor = when {
+                    item.score >= 80 -> CyberAccent
+                    item.score >= 55 -> CyberWarn
+                    else -> CyberDanger
+                }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CyberCard),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            copyTextToClipboard(context, "Laporan ${item.targetName}", item.summary)
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "[${item.type}] ${item.targetName}",
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text("${item.subtitle} • ${item.timestamp}", color = CyberTextDim, fontSize = 11.sp)
+                            Text("Ketuk untuk salin laporan", color = CyberAccent, fontSize = 10.sp)
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(badgeColor.copy(alpha = 0.16f))
+                        ) {
+                            Text("${item.score}", color = badgeColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. PIN LOCK
+        item {
+            Spacer(modifier = Modifier.height(6.dp))
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberCard),
                 shape = RoundedCornerShape(14.dp),
@@ -895,6 +1012,7 @@ fun RulesTab(
             }
         }
 
+        // 3. CHECKLIST RULE
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CyberCard),
