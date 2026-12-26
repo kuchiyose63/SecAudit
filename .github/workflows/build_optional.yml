@@ -3,11 +3,41 @@ name: Build & Release SecAudit
 on:
   workflow_dispatch:
     inputs:
+      run_gitleaks:
+        description: 'Scan Secret dengan Gitleaks'
+        required: false
+        default: true
+        type: boolean
       run_lint:
         description: 'Jalankan Android Lint (agak lama, centang saat mau publish)'
         required: false
         default: false
         type: boolean
+      run_unit_test:
+        description: 'Jalankan Unit Test (testReleaseUnitTest)'
+        required: false
+        default: false
+        type: boolean
+      version_bump:
+        description: 'Tipe kenaikan versi'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      publish_release:
+        description: 'Upload APK ke GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+      release_note:
+        description: 'Catatan rilis tambahan (opsional)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -22,6 +52,7 @@ jobs:
           fetch-depth: 0
 
       - name: Scan Secret dengan Gitleaks
+        if: ${{ inputs.run_gitleaks == true }}
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -47,12 +78,24 @@ jobs:
           MINOR=${MINOR:-0}
           PATCH=${PATCH:-0}
 
-          COMMIT_MSG=$(git log -1 --pretty=%B | tr '[:upper:]' '[:lower:]')
-          if [[ "$COMMIT_MSG" == feat* ]] || [[ "$COMMIT_MSG" == new* ]]; then
+          BUMP="${{ inputs.version_bump }}"
+          if [ "$BUMP" = "major" ]; then
+            MAJOR=$((MAJOR + 1))
+            MINOR=0
+            PATCH=0
+          elif [ "$BUMP" = "minor" ]; then
             MINOR=$((MINOR + 1))
             PATCH=0
-          else
+          elif [ "$BUMP" = "patch" ]; then
             PATCH=$((PATCH + 1))
+          else
+            COMMIT_MSG=$(git log -1 --pretty=%B | tr '[:upper:]' '[:lower:]')
+            if [[ "$COMMIT_MSG" == feat* ]] || [[ "$COMMIT_MSG" == new* ]]; then
+              MINOR=$((MINOR + 1))
+              PATCH=0
+            else
+              PATCH=$((PATCH + 1))
+            fi
           fi
 
           NEW_VER="${MAJOR}.${MINOR}.${PATCH}"
@@ -60,7 +103,7 @@ jobs:
           echo "name=$NEW_VER" >> $GITHUB_OUTPUT
           echo "tag=v$NEW_VER" >> $GITHUB_OUTPUT
           echo "code=$VER_CODE" >> $GITHUB_OUTPUT
-          echo "Build Version: v$NEW_VER (code: $VER_CODE)"
+          echo "Build Version: v$NEW_VER (code: $VER_CODE, bump: $BUMP)"
 
       - name: Decode Release Keystore (If Secret Exists)
         env:
@@ -74,7 +117,15 @@ jobs:
             echo "No KEYSTORE_BASE64 secret found, using debug fallback signing."
           fi
 
-      - name: Jalankan Android Lint (Jika Dicentang)
+      - name: Jalankan Unit Test
+        if: ${{ inputs.run_unit_test == true }}
+        run: |
+          gradle testReleaseUnitTest \
+            -PappVersionCode=${{ steps.version.outputs.code }} \
+            -PappVersionName=${{ steps.version.outputs.name }} \
+            --no-daemon
+
+      - name: Jalankan Android Lint
         if: ${{ inputs.run_lint == true }}
         run: |
           gradle lintRelease \
@@ -95,10 +146,12 @@ jobs:
             --no-daemon
 
       - name: Rename APK
+        if: ${{ inputs.publish_release == true }}
         run: |
           cp app/build/outputs/apk/release/app-release.apk "SecAuditM3-${{ steps.version.outputs.tag }}.apk"
 
       - name: Publish Directly to GitHub Releases (No Artifact)
+        if: ${{ inputs.publish_release == true }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
@@ -106,8 +159,11 @@ jobs:
           body: |
             Auto-release build **${{ steps.version.outputs.tag }}** (versionCode `${{ steps.version.outputs.code }}`)
             - R8 / ProGuard aktif
-            - Gitleaks secret scan aktif
+            - Gitleaks: `${{ inputs.run_gitleaks }}`
+            - Android Lint: `${{ inputs.run_lint }}`
+            - Unit Test: `${{ inputs.run_unit_test }}`
             - Diunggah langsung ke Releases (tanpa Actions Artifact)
+            ${{ inputs.release_note != '' && format('\n**Catatan:** {0}', inputs.release_note) || '' }}
           files: SecAuditM3-${{ steps.version.outputs.tag }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
