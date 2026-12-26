@@ -186,7 +186,7 @@ object SecurityAuditor {
         return list
     }
 
-    // ==================== OFFLINE APK AUDIT, KOMPATIBILITAS & SECRET SCANNER ====================
+    // ==================== OFFLINE APK AUDIT, KOMPATIBILITAS, .SO & SECRET SCANNER ====================
 
     suspend fun getAllInstalledApps(context: Context): List<InstalledAppItem> =
         withContext(Dispatchers.IO) {
@@ -325,7 +325,7 @@ object SecurityAuditor {
             }
         }
 
-    private fun scanApkForSecretsAndAbi(apkFile: File): Triple<Int, AuditFinding, Set<String>> {
+    private fun scanApkForSecretsAndAbi(apkFile: File): Triple<Int, List<AuditFinding>, Set<String>> {
         val secretPatterns = listOf(
             "Google API Key" to Regex("""AIza[0-9A-Za-z\-_]{35}"""),
             "Telegram Bot Token" to Regex("""\b[0-9]{8,10}:[a-zA-Z0-9_-]{35}\b"""),
@@ -349,6 +349,9 @@ object SecurityAuditor {
         val foundSecrets = mutableSetOf<String>()
         val foundHttpUrls = mutableSetOf<String>()
         val foundAbis = mutableSetOf<String>()
+        val nativeLibEntries = mutableListOf<String>()
+        val nativeSecretHits = mutableSetOf<String>()
+        val nativeHttpHits = mutableSetOf<String>()
 
         try {
             ZipInputStream(apkFile.inputStream()).use { zis ->
@@ -357,13 +360,49 @@ object SecurityAuditor {
                     val name = entry.name
                     val lower = name.lowercase(Locale.ROOT)
 
+                    // 1. Inspeksi Native Library (.so)
                     if (!entry.isDirectory && lower.startsWith("lib/") && lower.endsWith(".so")) {
                         val parts = name.split("/")
-                        if (parts.size >= 3) {
-                            foundAbis.add(parts[1])
+                        val abi = parts.getOrNull(1) ?: "unknown"
+                        val fileName = parts.lastOrNull() ?: name
+                        foundAbis.add(abi)
+
+                        if (entry.size in 4..12_000_000L) {
+                            val bytes = zis.readBytes()
+                            val isValidElf = bytes.size >= 4 &&
+                                bytes[0] == 0x7F.toByte() &&
+                                bytes[1] == 'E'.code.toByte() &&
+                                bytes[2] == 'L'.code.toByte() &&
+                                bytes[3] == 'F'.code.toByte()
+
+                            val sizeKb = bytes.size / 1024
+                            if (nativeLibEntries.size < 10) {
+                                nativeLibEntries.add("$fileName ($abi, ${sizeKb}KB${if (isValidElf) ", ELF" else ""})")
+                            }
+
+                            val text = String(bytes, StandardCharsets.ISO_8859_1)
+                            secretPatterns.forEach { (label, regex) ->
+                                regex.find(text)?.let { match ->
+                                    nativeSecretHits.add("$fileName: $label (${match.value.take(8)}****)")
+                                }
+                            }
+                            if (nativeHttpHits.size < 4) {
+                                httpUrlRegex.findAll(text).forEach { match ->
+                                    val url = match.value
+                                    if (ignoredDomains.none { url.contains(it, ignoreCase = true) } && url.length in 12..90) {
+                                        nativeHttpHits.add("$fileName: $url")
+                                    }
+                                }
+                            }
+                        } else {
+                            if (nativeLibEntries.size < 10) {
+                                val sizeMb = if (entry.size > 0) "%.1fMB".format(entry.size / (1024.0 * 1024.0)) else "besar"
+                                nativeLibEntries.add("$fileName ($abi, $sizeMb - string scan dilewati)")
+                            }
                         }
                     }
 
+                    // 2. Scan DEX & Resource teks
                     val isScannable = !entry.isDirectory &&
                         (lower.endsWith(".dex") || lower.endsWith(".json") || lower.endsWith(".properties") || lower.endsWith(".xml") || lower.endsWith(".js"))
 
@@ -395,43 +434,113 @@ object SecurityAuditor {
         } catch (_: Exception) {
             return Triple(
                 0,
-                AuditFinding(
-                    "Static Secret Scan",
-                    "Pemindaian string DEX dilewati (file dilindungi/terbatas).",
-                    Severity.SAFE
+                listOf(
+                    AuditFinding(
+                        "Static & Native Scan",
+                        "Pemindaian file DEX/.so dilewati (file dilindungi/terbatas).",
+                        Severity.SAFE
+                    )
                 ),
                 foundAbis
             )
         }
 
-        val findingPair = when {
+        val findings = mutableListOf<AuditFinding>()
+        var deduction = 0
+
+        // Hasil scan DEX/Resource
+        when {
             foundSecrets.isNotEmpty() -> {
+                deduction += 25
                 val detail = "Potensi kredensial hardcoded terdeteksi: ${foundSecrets.joinToString(", ")}" +
                     if (foundHttpUrls.isNotEmpty()) " | HTTP URL: ${foundHttpUrls.take(2).joinToString(", ")}" else ""
-                25 to AuditFinding(
-                    "Hardcoded Secret Terdeteksi!",
-                    detail,
-                    Severity.CRITICAL,
-                    "Pindahkan API Key / Token ke backend (misal Cloudflare Workers) atau GitHub Secrets, lalu rotasi/ganti token lama yang sudah sempat masuk APK."
+                findings.add(
+                    AuditFinding(
+                        "Hardcoded Secret Terdeteksi (DEX)!",
+                        detail,
+                        Severity.CRITICAL,
+                        "Pindahkan API Key / Token ke backend (misal Cloudflare Workers) atau GitHub Secrets, lalu rotasi token lama."
+                    )
                 )
             }
             foundHttpUrls.isNotEmpty() -> {
-                10 to AuditFinding(
-                    "Cleartext HTTP URL (${foundHttpUrls.size})",
-                    "Ditemukan URL http:// non-HTTPS: ${foundHttpUrls.take(3).joinToString(", ")}",
-                    Severity.WARNING,
-                    "Ubah URL menjadi https:// dan pasang android:usesCleartextTraffic=\"false\" di AndroidManifest.xml."
+                deduction += 10
+                findings.add(
+                    AuditFinding(
+                        "Cleartext HTTP URL (${foundHttpUrls.size})",
+                        "Ditemukan URL http:// non-HTTPS: ${foundHttpUrls.take(3).joinToString(", ")}",
+                        Severity.WARNING,
+                        "Ubah URL menjadi https:// dan pasang android:usesCleartextTraffic=\"false\" di AndroidManifest.xml."
+                    )
                 )
             }
             else -> {
-                0 to AuditFinding(
-                    "Static Secret Scan Bersih",
-                    "Tidak ditemukan pola API Key, Token Bot, maupun URL HTTP hardcoded.",
-                    Severity.SAFE
+                findings.add(
+                    AuditFinding(
+                        "Static Secret Scan Bersih",
+                        "Tidak ditemukan pola API Key, Token Bot, maupun URL HTTP hardcoded di DEX.",
+                        Severity.SAFE
+                    )
                 )
             }
         }
-        return Triple(findingPair.first, findingPair.second, foundAbis)
+
+        // Hasil inspeksi Native Library (.so)
+        if (nativeLibEntries.isEmpty()) {
+            findings.add(
+                AuditFinding(
+                    "Native Library (.so): Tidak Ada",
+                    "APK ini murni Kotlin/Java tanpa binary native C/C++.",
+                    Severity.SAFE
+                )
+            )
+        } else {
+            val detailText = buildString {
+                append("Ditemukan di ABI ${foundAbis.sorted().joinToString(", ")}: ")
+                append(nativeLibEntries.joinToString(" • "))
+                if (nativeSecretHits.isNotEmpty()) {
+                    append("\n⚠ Secret di .so: ${nativeSecretHits.take(3).joinToString(", ")}")
+                }
+                if (nativeHttpHits.isNotEmpty()) {
+                    append("\n⚠ HTTP URL di .so: ${nativeHttpHits.take(2).joinToString(", ")}")
+                }
+            }
+            when {
+                nativeSecretHits.isNotEmpty() -> {
+                    deduction += 25
+                    findings.add(
+                        AuditFinding(
+                            "Native Library (.so) — Secret Terdeteksi!",
+                            detailText,
+                            Severity.CRITICAL,
+                            "Jangan simpan API Key/Token di kode C/C++ (.so) karena tetap bisa diekstrak dengan string scanner."
+                        )
+                    )
+                }
+                nativeHttpHits.isNotEmpty() -> {
+                    deduction += 10
+                    findings.add(
+                        AuditFinding(
+                            "Native Library (.so) — Cleartext HTTP",
+                            detailText,
+                            Severity.WARNING,
+                            "Ganti URL http:// di kode native menjadi https://."
+                        )
+                    )
+                }
+                else -> {
+                    findings.add(
+                        AuditFinding(
+                            "Native Library (.so) Inspector (${nativeLibEntries.size})",
+                            detailText,
+                            Severity.SAFE
+                        )
+                    )
+                }
+            }
+        }
+
+        return Triple(deduction, findings, foundAbis)
     }
 
     private fun extractBaseApkFromBundle(bundleFile: File, outDir: File): File? {
@@ -510,12 +619,12 @@ object SecurityAuditor {
             findings.add(AuditFinding("android:allowBackup = false", "Aman. Backup data otomatis dinonaktifkan.", Severity.SAFE))
         }
 
-        // 3. Static Secret, Cleartext HTTP & ABI Scanner
+        // 3. Static Secret, Cleartext HTTP & Native Library (.so) Scanner
         var detectedAbis: Set<String> = emptySet()
         if (apkFileForSecretScan != null) {
-            val (deduction, secretFinding, abis) = scanApkForSecretsAndAbi(apkFileForSecretScan)
+            val (deduction, scanFindings, abis) = scanApkForSecretsAndAbi(apkFileForSecretScan)
             score -= deduction
-            findings.add(secretFinding)
+            findings.addAll(scanFindings)
             detectedAbis = abis
         }
 
