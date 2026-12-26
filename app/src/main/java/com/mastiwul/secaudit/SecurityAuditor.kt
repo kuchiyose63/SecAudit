@@ -186,7 +186,7 @@ object SecurityAuditor {
         return list
     }
 
-    // ==================== OFFLINE APK AUDIT & SECRET SCANNER ====================
+    // ==================== OFFLINE APK AUDIT, KOMPATIBILITAS & SECRET SCANNER ====================
 
     suspend fun getAllInstalledApps(context: Context): List<InstalledAppItem> =
         withContext(Dispatchers.IO) {
@@ -325,7 +325,7 @@ object SecurityAuditor {
             }
         }
 
-    private fun scanApkForSecrets(apkFile: File): Pair<Int, AuditFinding> {
+    private fun scanApkForSecretsAndAbi(apkFile: File): Triple<Int, AuditFinding, Set<String>> {
         val secretPatterns = listOf(
             "Google API Key" to Regex("""AIza[0-9A-Za-z\-_]{35}"""),
             "Telegram Bot Token" to Regex("""\b[0-9]{8,10}:[a-zA-Z0-9_-]{35}\b"""),
@@ -348,14 +348,24 @@ object SecurityAuditor {
 
         val foundSecrets = mutableSetOf<String>()
         val foundHttpUrls = mutableSetOf<String>()
+        val foundAbis = mutableSetOf<String>()
 
         try {
             ZipInputStream(apkFile.inputStream()).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    val name = entry.name.lowercase(Locale.ROOT)
+                    val name = entry.name
+                    val lower = name.lowercase(Locale.ROOT)
+
+                    if (!entry.isDirectory && lower.startsWith("lib/") && lower.endsWith(".so")) {
+                        val parts = name.split("/")
+                        if (parts.size >= 3) {
+                            foundAbis.add(parts[1])
+                        }
+                    }
+
                     val isScannable = !entry.isDirectory &&
-                        (name.endsWith(".dex") || name.endsWith(".json") || name.endsWith(".properties") || name.endsWith(".xml") || name.endsWith(".js"))
+                        (lower.endsWith(".dex") || lower.endsWith(".json") || lower.endsWith(".properties") || lower.endsWith(".xml") || lower.endsWith(".js"))
 
                     if (isScannable && entry.size in 1..18_000_000L) {
                         val bytes = zis.readBytes()
@@ -383,14 +393,18 @@ object SecurityAuditor {
                 }
             }
         } catch (_: Exception) {
-            return 0 to AuditFinding(
-                "Static Secret Scan",
-                "Pemindaian string DEX dilewati (file dilindungi/terbatas).",
-                Severity.SAFE
+            return Triple(
+                0,
+                AuditFinding(
+                    "Static Secret Scan",
+                    "Pemindaian string DEX dilewati (file dilindungi/terbatas).",
+                    Severity.SAFE
+                ),
+                foundAbis
             )
         }
 
-        return when {
+        val findingPair = when {
             foundSecrets.isNotEmpty() -> {
                 val detail = "Potensi kredensial hardcoded terdeteksi: ${foundSecrets.joinToString(", ")}" +
                     if (foundHttpUrls.isNotEmpty()) " | HTTP URL: ${foundHttpUrls.take(2).joinToString(", ")}" else ""
@@ -417,6 +431,7 @@ object SecurityAuditor {
                 )
             }
         }
+        return Triple(findingPair.first, findingPair.second, foundAbis)
     }
 
     private fun extractBaseApkFromBundle(bundleFile: File, outDir: File): File? {
@@ -457,7 +472,8 @@ object SecurityAuditor {
         apkFileForSecretScan: File?
     ): ApkAuditResult {
         val versionName = pkgInfo.versionName ?: "-"
-        val appFlags = pkgInfo.applicationInfo?.flags ?: 0
+        val appInfo = pkgInfo.applicationInfo
+        val appFlags = appInfo?.flags ?: 0
 
         val findings = mutableListOf<AuditFinding>()
         var score = 100
@@ -494,14 +510,29 @@ object SecurityAuditor {
             findings.add(AuditFinding("android:allowBackup = false", "Aman. Backup data otomatis dinonaktifkan.", Severity.SAFE))
         }
 
-        // 3. Static Secret & Cleartext HTTP Scanner
+        // 3. Static Secret, Cleartext HTTP & ABI Scanner
+        var detectedAbis: Set<String> = emptySet()
         if (apkFileForSecretScan != null) {
-            val (deduction, secretFinding) = scanApkForSecrets(apkFileForSecretScan)
+            val (deduction, secretFinding, abis) = scanApkForSecretsAndAbi(apkFileForSecretScan)
             score -= deduction
             findings.add(secretFinding)
+            detectedAbis = abis
         }
 
-        // 4. Komponen exported
+        // 4. Kompatibilitas Perangkat (minSdk, targetSdk, Ukuran APK, ABI)
+        val minSdk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) appInfo?.minSdkVersion ?: -1 else -1
+        val targetSdk = appInfo?.targetSdkVersion ?: -1
+        val sizeMb = apkFileForSecretScan?.let { "%.2f MB".format(it.length() / (1024.0 * 1024.0)) } ?: "-"
+        val abiText = if (detectedAbis.isEmpty()) "Universal (tanpa native lib .so)" else detectedAbis.sorted().joinToString(", ")
+        findings.add(
+            AuditFinding(
+                "Kompatibilitas & Struktur APK",
+                "minSdk: API $minSdk • targetSdk: API $targetSdk • Ukuran: $sizeMb • ABI: $abiText",
+                Severity.SAFE
+            )
+        )
+
+        // 5. Komponen exported
         val exportedActivities = pkgInfo.activities?.count { it.exported } ?: 0
         val exportedServices = pkgInfo.services?.count { it.exported } ?: 0
         val exportedReceivers = pkgInfo.receivers?.count { it.exported } ?: 0
@@ -526,7 +557,7 @@ object SecurityAuditor {
             )
         }
 
-        // 5. Permission Sensitif
+        // 6. Permission Sensitif
         val requested = pkgInfo.requestedPermissions?.toList() ?: emptyList()
         val sensitiveList = listOf(
             "READ_SMS",
@@ -566,7 +597,7 @@ object SecurityAuditor {
             findings.add(AuditFinding("Izin Sensitif (0)", "Tidak meminta izin berbahaya utama.", Severity.SAFE))
         }
 
-        // 6. SHA-256 Signature
+        // 7. SHA-256 Signature
         findings.add(AuditFinding("Sertifikat Signing (SHA-256)", sha256, Severity.SAFE))
 
         return ApkAuditResult(
@@ -598,7 +629,6 @@ object SecurityAuditor {
             normalizedUrl
         }
 
-        // 1. DNS Lookup (IP Addresses)
         val ipAddresses = try {
             InetAddress.getAllByName(host)
                 .mapNotNull { it.hostAddress }
@@ -610,7 +640,6 @@ object SecurityAuditor {
             "Gagal resolve DNS"
         }
 
-        // 2. Cek Redirect HTTP -> HTTPS
         val redirectStatus = checkHttpToHttpsRedirect(host)
 
         val findings = mutableListOf<AuditFinding>()
@@ -668,7 +697,6 @@ object SecurityAuditor {
                     isCloudflare = isCf
                 )
 
-                // TLS & Cert Check
                 if (handshake != null) {
                     val daysLeft = x509?.notAfter?.let {
                         ((it.time - System.currentTimeMillis()) / (1000L * 60 * 60 * 24))
@@ -695,7 +723,6 @@ object SecurityAuditor {
                     }
                 }
 
-                // HSTS
                 val hsts = headers["Strict-Transport-Security"]
                 if (hsts.isNullOrBlank()) {
                     score -= 10
@@ -711,7 +738,6 @@ object SecurityAuditor {
                     findings.add(AuditFinding("HSTS Aktif", hsts, Severity.SAFE))
                 }
 
-                // CSP
                 val csp = headers["Content-Security-Policy"]
                 if (csp.isNullOrBlank()) {
                     score -= 10
@@ -727,7 +753,6 @@ object SecurityAuditor {
                     findings.add(AuditFinding("CSP Aktif", csp.take(100), Severity.SAFE))
                 }
 
-                // X-Content-Type-Options
                 val xcto = headers["X-Content-Type-Options"]
                 if (xcto.equals("nosniff", ignoreCase = true)) {
                     findings.add(AuditFinding("X-Content-Type-Options: nosniff", "Melindungi dari MIME-sniffing.", Severity.SAFE))
@@ -743,7 +768,6 @@ object SecurityAuditor {
                     )
                 }
 
-                // X-Frame-Options
                 val xfo = headers["X-Frame-Options"]
                 if (xfo.isNullOrBlank()) {
                     score -= 10
@@ -759,7 +783,6 @@ object SecurityAuditor {
                     findings.add(AuditFinding("X-Frame-Options: $xfo", "Perlindungan clickjacking aktif.", Severity.SAFE))
                 }
 
-                // Referrer-Policy
                 val refPolicy = headers["Referrer-Policy"]
                 if (refPolicy.isNullOrBlank()) {
                     score -= 5
@@ -775,7 +798,6 @@ object SecurityAuditor {
                     findings.add(AuditFinding("Referrer-Policy: $refPolicy", "Kontrol referrer aktif.", Severity.SAFE))
                 }
 
-                // Permissions-Policy
                 val permPolicy = headers["Permissions-Policy"]
                 if (permPolicy.isNullOrBlank()) {
                     score -= 5
@@ -791,7 +813,6 @@ object SecurityAuditor {
                     findings.add(AuditFinding("Permissions-Policy Aktif", permPolicy.take(90), Severity.SAFE))
                 }
 
-                // Server / X-Powered-By Exposure
                 if (poweredBy != "Disembunyikan") {
                     score -= 5
                     findings.add(
@@ -804,7 +825,6 @@ object SecurityAuditor {
                     )
                 }
 
-                // Uji Input Validation & Rate-Limit ringan (4 probe)
                 if (runResilienceTest) {
                     val (deduction, resilienceFinding) = runEndpointResilienceProbes(normalizedUrl)
                     score -= deduction
