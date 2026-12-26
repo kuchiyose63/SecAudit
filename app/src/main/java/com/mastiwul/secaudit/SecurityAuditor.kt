@@ -14,6 +14,7 @@ import androidx.security.crypto.MasterKey
 import com.mastiwul.secaudit.model.ApkAuditResult
 import com.mastiwul.secaudit.model.AuditFinding
 import com.mastiwul.secaudit.model.AuditHistoryItem
+import com.mastiwul.secaudit.model.EndpointInfo
 import com.mastiwul.secaudit.model.InstalledAppItem
 import com.mastiwul.secaudit.model.OnlineAuditResult
 import com.mastiwul.secaudit.model.Severity
@@ -25,6 +26,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.InetAddress
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
@@ -42,6 +45,15 @@ object SecurityAuditor {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .followRedirects(true)
+            .build()
+    }
+
+    private val noRedirectClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -134,7 +146,12 @@ object SecurityAuditor {
         val isDebugging = Debug.isDebuggerConnected() || Debug.waitingForDebugger()
         list.add(
             if (isDebugging) {
-                AuditFinding("Debugger Terdeteksi", "Proses sedang ditempel debugger.", Severity.CRITICAL)
+                AuditFinding(
+                    "Debugger Terdeteksi",
+                    "Proses sedang ditempel debugger.",
+                    Severity.CRITICAL,
+                    "Tutup ADB/debugger dan pastikan build rilis menggunakan isDebuggable = false."
+                )
             } else {
                 AuditFinding("Debugger Bersih", "Tidak ada debugger aktif.", Severity.SAFE)
             }
@@ -148,15 +165,21 @@ object SecurityAuditor {
                 if (match) {
                     AuditFinding("Signature Asli", "SHA-256 sertifikat cocok dengan build resmi.", Severity.SAFE)
                 } else {
-                    AuditFinding("Signature Tidak Cocok", "APK berpotensi telah di-repack/modifikasi.", Severity.CRITICAL)
+                    AuditFinding(
+                        "Signature Tidak Cocok",
+                        "APK berpotensi telah di-repack/modifikasi.",
+                        Severity.CRITICAL,
+                        "Perbarui secret EXPECTED_SIGNATURE_SHA256 atau pastikan APK diinstal dari release resmi."
+                    )
                 }
             )
         } else {
             list.add(
                 AuditFinding(
                     "Signature Self-Check",
-                    "SHA-256 aktif: ${currentSig.take(23)}... (set EXPECTED_SIGNATURE_SHA256 di Secrets untuk mengunci).",
-                    Severity.WARNING
+                    "SHA-256 aktif: ${currentSig.take(23)}...",
+                    Severity.WARNING,
+                    "Salin SHA-256 lengkap dari hasil scan SecAuditM3 lalu simpan ke GitHub Secrets dengan nama EXPECTED_SIGNATURE_SHA256."
                 )
             )
         }
@@ -206,7 +229,6 @@ object SecurityAuditor {
             val apkPath = pkgInfo.applicationInfo?.sourceDir
             val apkFile = apkPath?.let { File(it) }?.takeIf { it.exists() && it.canRead() }
             val result = evaluatePackageInfo(
-                pm = pm,
                 pkgInfo = pkgInfo,
                 appName = pkgInfo.applicationInfo?.loadLabel(pm)?.toString() ?: packageName,
                 sha256 = getSignatureSha256(context, packageName),
@@ -272,7 +294,6 @@ object SecurityAuditor {
                 val sha256 = extractSignatureSha256FromPackageInfo(pkgInfo)
                 val label = pkgInfo.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: fileName
                 val baseResult = evaluatePackageInfo(
-                    pm = pm,
                     pkgInfo = pkgInfo,
                     appName = label,
                     sha256 = sha256,
@@ -304,9 +325,6 @@ object SecurityAuditor {
             }
         }
 
-    /**
-     * Memindai file DEX & resource APK untuk mendeteksi potensi API Key / Token / HTTP Cleartext URL hardcoded.
-     */
     private fun scanApkForSecrets(apkFile: File): Pair<Int, AuditFinding> {
         val secretPatterns = listOf(
             "Google API Key" to Regex("""AIza[0-9A-Za-z\-_]{35}"""),
@@ -339,7 +357,6 @@ object SecurityAuditor {
                     val isScannable = !entry.isDirectory &&
                         (name.endsWith(".dex") || name.endsWith(".json") || name.endsWith(".properties") || name.endsWith(".xml") || name.endsWith(".js"))
 
-                    // Batasi ukuran entri per file max 18 MB agar hemat RAM
                     if (isScannable && entry.size in 1..18_000_000L) {
                         val bytes = zis.readBytes()
                         val text = String(bytes, StandardCharsets.ISO_8859_1)
@@ -377,13 +394,19 @@ object SecurityAuditor {
             foundSecrets.isNotEmpty() -> {
                 val detail = "Potensi kredensial hardcoded terdeteksi: ${foundSecrets.joinToString(", ")}" +
                     if (foundHttpUrls.isNotEmpty()) " | HTTP URL: ${foundHttpUrls.take(2).joinToString(", ")}" else ""
-                25 to AuditFinding("Hardcoded Secret Terdeteksi!", detail, Severity.CRITICAL)
+                25 to AuditFinding(
+                    "Hardcoded Secret Terdeteksi!",
+                    detail,
+                    Severity.CRITICAL,
+                    "Pindahkan API Key / Token ke backend (misal Cloudflare Workers) atau GitHub Secrets, lalu rotasi/ganti token lama yang sudah sempat masuk APK."
+                )
             }
             foundHttpUrls.isNotEmpty() -> {
                 10 to AuditFinding(
                     "Cleartext HTTP URL (${foundHttpUrls.size})",
                     "Ditemukan URL http:// non-HTTPS: ${foundHttpUrls.take(3).joinToString(", ")}",
-                    Severity.WARNING
+                    Severity.WARNING,
+                    "Ubah URL menjadi https:// dan pasang android:usesCleartextTraffic=\"false\" di AndroidManifest.xml."
                 )
             }
             else -> {
@@ -428,7 +451,6 @@ object SecurityAuditor {
     }
 
     private fun evaluatePackageInfo(
-        pm: PackageManager,
         pkgInfo: PackageInfo,
         appName: String,
         sha256: String,
@@ -440,7 +462,7 @@ object SecurityAuditor {
         val findings = mutableListOf<AuditFinding>()
         var score = 100
 
-        // 1. Cek android:debuggable
+        // 1. android:debuggable
         val isDebuggable = (appFlags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (isDebuggable) {
             score -= 25
@@ -448,22 +470,24 @@ object SecurityAuditor {
                 AuditFinding(
                     "android:debuggable = true",
                     "Berbahaya di build rilis. APK mudah di-attach debugger & diinspeksi.",
-                    Severity.CRITICAL
+                    Severity.CRITICAL,
+                    "Di app/build.gradle.kts bagian buildTypes { release { ... } }, set isDebuggable = false lalu build ulang assembleRelease."
                 )
             )
         } else {
             findings.add(AuditFinding("android:debuggable = false", "Aman. Mode debug dimatikan.", Severity.SAFE))
         }
 
-        // 2. Cek android:allowBackup
+        // 2. android:allowBackup
         val allowBackup = (appFlags and ApplicationInfo.FLAG_ALLOW_BACKUP) != 0
         if (allowBackup) {
             score -= 15
             findings.add(
                 AuditFinding(
                     "android:allowBackup = true",
-                    "Data lokal berpotensi ikut ter-backup. Disarankan false untuk data sensitif.",
-                    Severity.WARNING
+                    "Data lokal berpotensi ikut ter-backup tanpa enkripsi tambahan.",
+                    Severity.WARNING,
+                    "Tambahkan android:allowBackup=\"false\" dan android:fullBackupContent=\"false\" di tag <application> pada AndroidManifest.xml."
                 )
             )
         } else {
@@ -477,7 +501,7 @@ object SecurityAuditor {
             findings.add(secretFinding)
         }
 
-        // 4. Cek exported components
+        // 4. Komponen exported
         val exportedActivities = pkgInfo.activities?.count { it.exported } ?: 0
         val exportedServices = pkgInfo.services?.count { it.exported } ?: 0
         val exportedReceivers = pkgInfo.receivers?.count { it.exported } ?: 0
@@ -487,8 +511,9 @@ object SecurityAuditor {
             findings.add(
                 AuditFinding(
                     "Komponen Exported ($totalExported)",
-                    "Activity: $exportedActivities, Service: $exportedServices, Receiver: $exportedReceivers. Pastikan semuanya memang perlu diakses app lain.",
-                    Severity.WARNING
+                    "Activity: $exportedActivities, Service: $exportedServices, Receiver: $exportedReceivers.",
+                    Severity.WARNING,
+                    "Set android:exported=\"false\" untuk Activity/Service/Receiver yang tidak perlu dipanggil aplikasi lain."
                 )
             )
         } else {
@@ -501,7 +526,7 @@ object SecurityAuditor {
             )
         }
 
-        // 5. Cek Permission Sensitif
+        // 5. Permission Sensitif
         val requested = pkgInfo.requestedPermissions?.toList() ?: emptyList()
         val sensitiveList = listOf(
             "READ_SMS",
@@ -520,9 +545,23 @@ object SecurityAuditor {
 
         if (matchedSensitive.size >= 4) {
             score -= 10
-            findings.add(AuditFinding("Izin Sensitif (${matchedSensitive.size})", matchedSensitive.joinToString(", "), Severity.WARNING))
+            findings.add(
+                AuditFinding(
+                    "Izin Sensitif (${matchedSensitive.size})",
+                    matchedSensitive.joinToString(", "),
+                    Severity.WARNING,
+                    "Hapus <uses-permission> yang tidak benar-benar dipakai di AndroidManifest.xml untuk memperkecil permukaan risiko."
+                )
+            )
         } else if (matchedSensitive.isNotEmpty()) {
-            findings.add(AuditFinding("Izin Sensitif (${matchedSensitive.size})", matchedSensitive.joinToString(", "), Severity.WARNING))
+            findings.add(
+                AuditFinding(
+                    "Izin Sensitif (${matchedSensitive.size})",
+                    matchedSensitive.joinToString(", "),
+                    Severity.WARNING,
+                    "Pastikan izin ini memang dibutuhkan oleh fitur utama aplikasi."
+                )
+            )
         } else {
             findings.add(AuditFinding("Izin Sensitif (0)", "Tidak meminta izin berbahaya utama.", Severity.SAFE))
         }
@@ -540,7 +579,7 @@ object SecurityAuditor {
         )
     }
 
-    // ==================== ONLINE AUDIT & RESILIENCE TEST ====================
+    // ==================== ONLINE AUDIT, INFO ENDPOINT & RESILIENCE ====================
 
     suspend fun auditEndpoint(
         context: Context,
@@ -553,12 +592,40 @@ object SecurityAuditor {
             "https://${rawUrl.trim()}"
         }
 
+        val host = try {
+            URI(normalizedUrl).host ?: normalizedUrl
+        } catch (_: Exception) {
+            normalizedUrl
+        }
+
+        // 1. DNS Lookup (IP Addresses)
+        val ipAddresses = try {
+            InetAddress.getAllByName(host)
+                .mapNotNull { it.hostAddress }
+                .distinct()
+                .take(4)
+                .joinToString(", ")
+                .ifBlank { "-" }
+        } catch (_: Exception) {
+            "Gagal resolve DNS"
+        }
+
+        // 2. Cek Redirect HTTP -> HTTPS
+        val redirectStatus = checkHttpToHttpsRedirect(host)
+
         val findings = mutableListOf<AuditFinding>()
         var score = 100
 
         if (normalizedUrl.startsWith("http://")) {
             score -= 35
-            findings.add(AuditFinding("Tidak Menggunakan HTTPS", "Koneksi HTTP biasa rentan disadap (MitM).", Severity.CRITICAL))
+            findings.add(
+                AuditFinding(
+                    "Tidak Menggunakan HTTPS",
+                    "Koneksi HTTP biasa rentan disadap (MitM).",
+                    Severity.CRITICAL,
+                    "Aktifkan SSL/TLS (HTTPS) di server atau aktifkan Always Use HTTPS di dashboard Cloudflare."
+                )
+            )
         }
 
         val request = Request.Builder()
@@ -574,6 +641,7 @@ object SecurityAuditor {
                 val headers = response.headers
                 val handshake = response.handshake
                 val tlsVer = handshake?.tlsVersion?.javaName ?: "None"
+                val cipherSuite = handshake?.cipherSuite?.javaName ?: "-"
                 val x509 = handshake?.peerCertificates?.firstOrNull() as? X509Certificate
                 val issuerName = x509?.issuerX500Principal?.name
                     ?.split(",")
@@ -584,6 +652,23 @@ object SecurityAuditor {
                 val dateFormat = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
                 val expiryStr = x509?.notAfter?.let { dateFormat.format(it) } ?: "-"
 
+                val serverHeader = headers["Server"] ?: "Disembunyikan"
+                val poweredBy = headers["X-Powered-By"] ?: "Disembunyikan"
+                val contentType = headers["Content-Type"] ?: "-"
+                val isCf = !headers["CF-Ray"].isNullOrBlank() || serverHeader.contains("cloudflare", ignoreCase = true)
+
+                val endpointInfo = EndpointInfo(
+                    host = host,
+                    ipAddresses = ipAddresses,
+                    serverBanner = serverHeader,
+                    poweredBy = poweredBy,
+                    contentType = contentType,
+                    cipherSuite = cipherSuite,
+                    httpRedirectsToHttps = redirectStatus,
+                    isCloudflare = isCf
+                )
+
+                // TLS & Cert Check
                 if (handshake != null) {
                     val daysLeft = x509?.notAfter?.let {
                         ((it.time - System.currentTimeMillis()) / (1000L * 60 * 60 * 24))
@@ -595,7 +680,8 @@ object SecurityAuditor {
                             AuditFinding(
                                 "Sertifikat Segera Kedaluwarsa",
                                 "Berlaku s/d $expiryStr ($daysLeft hari lagi) • Penerbit: $issuerName",
-                                Severity.WARNING
+                                Severity.WARNING,
+                                "Perpanjang sertifikat SSL/TLS sekarang (misal via Let's Encrypt / AutoSSL / Cloudflare Edge Certificate)."
                             )
                         )
                     } else {
@@ -609,39 +695,116 @@ object SecurityAuditor {
                     }
                 }
 
+                // HSTS
                 val hsts = headers["Strict-Transport-Security"]
                 if (hsts.isNullOrBlank()) {
-                    score -= 15
-                    findings.add(AuditFinding("HSTS Tidak Ada", "Header Strict-Transport-Security belum dipasang.", Severity.WARNING))
+                    score -= 10
+                    findings.add(
+                        AuditFinding(
+                            "HSTS Tidak Ada",
+                            "Header Strict-Transport-Security belum dipasang.",
+                            Severity.WARNING,
+                            "Tambahkan header: Strict-Transport-Security: max-age=31536000; includeSubDomains; preload"
+                        )
+                    )
                 } else {
                     findings.add(AuditFinding("HSTS Aktif", hsts, Severity.SAFE))
                 }
 
+                // CSP
                 val csp = headers["Content-Security-Policy"]
                 if (csp.isNullOrBlank()) {
-                    score -= 15
-                    findings.add(AuditFinding("CSP Tidak Ada", "Header Content-Security-Policy belum terdeteksi.", Severity.WARNING))
+                    score -= 10
+                    findings.add(
+                        AuditFinding(
+                            "CSP Tidak Ada",
+                            "Header Content-Security-Policy belum terdeteksi.",
+                            Severity.WARNING,
+                            "Tambahkan header Content-Security-Policy: default-src 'self' (sesuaikan dengan resource domain yang dipakai)."
+                        )
+                    )
                 } else {
                     findings.add(AuditFinding("CSP Aktif", csp.take(100), Severity.SAFE))
                 }
 
+                // X-Content-Type-Options
                 val xcto = headers["X-Content-Type-Options"]
                 if (xcto.equals("nosniff", ignoreCase = true)) {
                     findings.add(AuditFinding("X-Content-Type-Options: nosniff", "Melindungi dari MIME-sniffing.", Severity.SAFE))
                 } else {
                     score -= 10
-                    findings.add(AuditFinding("X-Content-Type-Options Kurang", "Disarankan set ke 'nosniff'.", Severity.WARNING))
+                    findings.add(
+                        AuditFinding(
+                            "X-Content-Type-Options Kurang",
+                            "Disarankan set ke 'nosniff'.",
+                            Severity.WARNING,
+                            "Tambahkan header: X-Content-Type-Options: nosniff"
+                        )
+                    )
                 }
 
+                // X-Frame-Options
                 val xfo = headers["X-Frame-Options"]
                 if (xfo.isNullOrBlank()) {
                     score -= 10
-                    findings.add(AuditFinding("X-Frame-Options Tidak Ada", "Disarankan DENY atau SAMEORIGIN untuk cegah clickjacking.", Severity.WARNING))
+                    findings.add(
+                        AuditFinding(
+                            "X-Frame-Options Tidak Ada",
+                            "Rawan dibungkus iframe oleh situs lain (clickjacking).",
+                            Severity.WARNING,
+                            "Tambahkan header: X-Frame-Options: DENY (atau SAMEORIGIN)."
+                        )
+                    )
                 } else {
                     findings.add(AuditFinding("X-Frame-Options: $xfo", "Perlindungan clickjacking aktif.", Severity.SAFE))
                 }
 
-                // Uji Input Validation & Rate-Limit ringan (terkontrol 4 probe)
+                // Referrer-Policy
+                val refPolicy = headers["Referrer-Policy"]
+                if (refPolicy.isNullOrBlank()) {
+                    score -= 5
+                    findings.add(
+                        AuditFinding(
+                            "Referrer-Policy Tidak Ada",
+                            "Header pengaman kebocoran URL asal belum dipasang.",
+                            Severity.WARNING,
+                            "Tambahkan header: Referrer-Policy: strict-origin-when-cross-origin"
+                        )
+                    )
+                } else {
+                    findings.add(AuditFinding("Referrer-Policy: $refPolicy", "Kontrol referrer aktif.", Severity.SAFE))
+                }
+
+                // Permissions-Policy
+                val permPolicy = headers["Permissions-Policy"]
+                if (permPolicy.isNullOrBlank()) {
+                    score -= 5
+                    findings.add(
+                        AuditFinding(
+                            "Permissions-Policy Tidak Ada",
+                            "Pembatasan fitur browser (kamera/mikrofon/lokasi) belum diatur.",
+                            Severity.WARNING,
+                            "Tambahkan header: Permissions-Policy: camera=(), microphone=(), geolocation=()"
+                        )
+                    )
+                } else {
+                    findings.add(AuditFinding("Permissions-Policy Aktif", permPolicy.take(90), Severity.SAFE))
+                }
+
+                // Server / X-Powered-By Exposure
+                if (poweredBy != "Disembunyikan") {
+                    score -= 5
+                    findings.add(
+                        AuditFinding(
+                            "Info Stack Terbuka (X-Powered-By)",
+                            "Server menampilkan: $poweredBy",
+                            Severity.WARNING,
+                            "Hapus header X-Powered-By di konfigurasi server/backend agar versi framework tidak mudah ditebak."
+                        )
+                    )
+                }
+
+                // Uji Input Validation & Rate-Limit ringan (4 probe)
                 if (runResilienceTest) {
                     val (deduction, resilienceFinding) = runEndpointResilienceProbes(normalizedUrl)
                     score -= deduction
@@ -657,6 +820,7 @@ object SecurityAuditor {
                     certExpiry = expiryStr,
                     responseTimeMs = elapsed,
                     score = score.coerceIn(0, 100),
+                    endpointInfo = endpointInfo,
                     findings = findings
                 )
 
@@ -666,7 +830,7 @@ object SecurityAuditor {
                         id = UUID.randomUUID().toString(),
                         type = "ONLINE",
                         targetName = normalizedUrl,
-                        subtitle = "HTTP ${response.code} • $tlsVer",
+                        subtitle = "HTTP ${response.code} • $tlsVer • $ipAddresses",
                         score = finalResult.score,
                         timestamp = nowTimestamp(),
                         summary = formatOnlineReport(finalResult)
@@ -685,14 +849,41 @@ object SecurityAuditor {
                 certExpiry = "-",
                 responseTimeMs = elapsed,
                 score = 0,
-                findings = listOf(AuditFinding("Koneksi Gagal", e.localizedMessage ?: "Tidak dapat terhubung ke server.", Severity.CRITICAL))
+                endpointInfo = EndpointInfo(host, ipAddresses, "-", "-", "-", "-", redirectStatus, false),
+                findings = listOf(
+                    AuditFinding(
+                        "Koneksi Gagal",
+                        e.localizedMessage ?: "Tidak dapat terhubung ke server.",
+                        Severity.CRITICAL,
+                        "Periksa kembali penulisan domain, koneksi internet, atau pastikan server aktif."
+                    )
+                )
             )
         }
     }
 
-    /**
-     * Mengirim 4 probe ringan untuk menguji penanganan input aneh & respons beruntun pada endpoint sendiri.
-     */
+    private fun checkHttpToHttpsRedirect(host: String): String {
+        return try {
+            val req = Request.Builder()
+                .url("http://$host")
+                .get()
+                .header("User-Agent", "SecAuditM3/${BuildConfig.VERSION_NAME}")
+                .build()
+            noRedirectClient.newCall(req).execute().use { resp ->
+                val loc = resp.header("Location") ?: ""
+                if (resp.code in 301..308 && loc.startsWith("https://", ignoreCase = true)) {
+                    "Ya (${resp.code} → HTTPS)"
+                } else if (resp.code in 200..299) {
+                    "Tidak (HTTP terbuka langsung)"
+                } else {
+                    "HTTP ${resp.code}"
+                }
+            }
+        } catch (_: Exception) {
+            "Tidak terjangkau / diblokir"
+        }
+    }
+
     private fun runEndpointResilienceProbes(baseUrl: String): Pair<Int, AuditFinding> {
         val separator = if (baseUrl.contains("?")) "&" else "?"
         val probes = listOf(
@@ -722,8 +913,9 @@ object SecurityAuditor {
         return when {
             hasServerError -> 20 to AuditFinding(
                 "Uji Validasi Input: Server Error (5xx)",
-                "Server mengembalikan error 500 saat menerima karakter uji (${codes.joinToString()}). Perketat validasi input!",
-                Severity.CRITICAL
+                "Server mengembalikan error 500 saat menerima karakter uji (${codes.joinToString()}).",
+                Severity.CRITICAL,
+                "Tambahkan validasi/sanitasi query parameter dan error handling try-catch agar tidak membocorkan error 500."
             )
             hasRateLimit -> 0 to AuditFinding(
                 "Uji Ketahanan & Rate-Limit: Aktif (429)",
@@ -750,23 +942,34 @@ object SecurityAuditor {
             result.findings.forEach {
                 appendLine("[${it.severity.name}] ${it.title}")
                 appendLine("  -> ${it.detail}")
+                if (!it.fixTip.isNullOrBlank()) {
+                    appendLine("  FIX: ${it.fixTip}")
+                }
             }
         }
     }
 
     fun formatOnlineReport(result: OnlineAuditResult): String {
         val timestamp = nowTimestamp()
+        val info = result.endpointInfo
         return buildString {
             appendLine("=== LAPORAN AUDIT ENDPOINT (SecAuditM3) ===")
             appendLine("Waktu   : $timestamp")
             appendLine("Target  : ${result.targetUrl}")
-            appendLine("Status  : HTTP ${result.httpCode} (${result.protocol} / ${result.tlsVersion})")
+            appendLine("Host/IP : ${info.host} (${info.ipAddresses})")
+            appendLine("Server  : ${info.serverBanner} | CF: ${if (info.isCloudflare) "Ya" else "Tidak"}")
+            appendLine("Redirect: ${info.httpRedirectsToHttps}")
+            appendLine("TLS     : ${result.tlsVersion} / ${info.cipherSuite}")
             appendLine("SSL Cert: ${result.certIssuer} (Exp: ${result.certExpiry})")
+            appendLine("Status  : HTTP ${result.httpCode} (${result.protocol}) • ${result.responseTimeMs}ms")
             appendLine("Skor    : ${result.score}/100")
             appendLine("-------------------------------------------")
             result.findings.forEach {
                 appendLine("[${it.severity.name}] ${it.title}")
                 appendLine("  -> ${it.detail}")
+                if (!it.fixTip.isNullOrBlank()) {
+                    appendLine("  FIX: ${it.fixTip}")
+                }
             }
         }
     }
