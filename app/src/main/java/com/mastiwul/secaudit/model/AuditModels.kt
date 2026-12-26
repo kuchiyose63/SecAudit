@@ -9,7 +9,8 @@ enum class Severity {
 data class AuditFinding(
     val title: String,
     val detail: String,
-    val severity: Severity
+    val severity: Severity,
+    val fixTip: String? = null
 )
 
 data class InstalledAppItem(
@@ -28,6 +29,17 @@ data class ApkAuditResult(
     val findings: List<AuditFinding>
 )
 
+data class EndpointInfo(
+    val host: String,
+    val ipAddresses: String,
+    val serverBanner: String,
+    val poweredBy: String,
+    val contentType: String,
+    val cipherSuite: String,
+    val httpRedirectsToHttps: String,
+    val isCloudflare: Boolean
+)
+
 data class OnlineAuditResult(
     val targetUrl: String,
     val httpCode: Int,
@@ -37,6 +49,7 @@ data class OnlineAuditResult(
     val certExpiry: String,
     val responseTimeMs: Long,
     val score: Int,
+    val endpointInfo: EndpointInfo,
     val findings: List<AuditFinding>
 )
 
