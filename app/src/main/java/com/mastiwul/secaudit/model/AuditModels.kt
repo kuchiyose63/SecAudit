@@ -40,6 +40,16 @@ data class OnlineAuditResult(
     val findings: List<AuditFinding>
 )
 
+data class AuditHistoryItem(
+    val id: String,
+    val type: String, // "OFFLINE" atau "ONLINE"
+    val targetName: String,
+    val subtitle: String,
+    val score: Int,
+    val timestamp: String,
+    val summary: String
+)
+
 data class ChecklistRule(
     val id: String,
     val category: String,
