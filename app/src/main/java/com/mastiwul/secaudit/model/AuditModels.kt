@@ -55,7 +55,7 @@ data class OnlineAuditResult(
 
 data class AuditHistoryItem(
     val id: String,
-    val type: String, // "OFFLINE" atau "ONLINE"
+    val type: String,
     val targetName: String,
     val subtitle: String,
     val score: Int,
